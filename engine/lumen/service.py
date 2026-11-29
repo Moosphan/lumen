@@ -795,6 +795,10 @@ def dispatch(state, request, local_home=None, include_system=False, *, cancel=No
         config = load_config(state)
         if local_home is not None:
             config.update(_local_home=str(local_home), _include_system=include_system)
+        if cmd == "disk_category_details":
+            home = Path(local_home) if local_home is not None else Path.home()
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            return {"category_details": disk_usage.indexed_details(config["report"], home, include_system)}
         if cmd == "scan_disk_usage":
             if local_home is None or config.get("labs"):
                 raise ValueError("当前工作区不支持启动盘分类盘点")

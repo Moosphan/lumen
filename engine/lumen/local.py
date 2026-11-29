@@ -428,12 +428,13 @@ def agent_inventory(report, extensions=()):
     return [agents[name] for name in sorted(agents, key=str.casefold)]
 
 
-def summarize(report):
-    """One category per indexed inode, with application bodies already aggregated."""
-    priority = ('apps', 'agent', 'library', 'downloads', 'media', 'models', 'other')
-    rank = {key: position for position, key in enumerate(priority)}
+CATEGORY_ORDER = ('apps', 'agent', 'library', 'downloads', 'media', 'models', 'other')
+
+
+def categorized_files(files):
+    rank = {key: position for position, key in enumerate(CATEGORY_ORDER)}
     identities = {}
-    for row in report['files']:
+    for row in files:
         kind = row['kind']
         if kind == 'model':
             category = 'models'
@@ -454,10 +455,15 @@ def summarize(report):
         identity = row['dev'], row['ino']
         previous = identities.get(identity)
         if previous is None or rank[category] < rank[previous[0]]:
-            identities[identity] = category, row['allocated_bytes']
+            identities[identity] = category, row
+    return identities.values()
+
+
+def summarize(report):
+    """One category per indexed inode, with application bodies already aggregated."""
     totals = defaultdict(int)
-    for category, size in identities.values():
-        totals[category] += size
+    for category, row in categorized_files(report['files']):
+        totals[category] += row['allocated_bytes']
     totals['apps'] += sum(a.get('inventory_bytes', 0) for a in report['apps'])
-    report['categories'] = [dict(id=key, bytes=totals[key]) for key in priority if totals[key]]
+    report['categories'] = [dict(id=key, bytes=totals[key]) for key in CATEGORY_ORDER if totals[key]]
     report['indexed_bytes'] = sum(totals.values())

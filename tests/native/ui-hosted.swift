@@ -458,6 +458,12 @@ private func fallbackReport(_ pid: pid_t) {
         }
         _ = try eventually("the native window title") { window(ax) }
         _ = try eventually("the storage chart legend") { element("存储构成", in: ax, button: false) }
+        try press("查看下载", in: ax)
+        _ = try eventually("the indexed downloads page") { element("下载明细", in: ax, button: false) }
+        try press("视频", in: ax)
+        let downloadFolder = (lab.appendingPathComponent("home/Downloads").path as NSString).abbreviatingWithTildeInPath
+        _ = try eventually("the indexed downloads location") { element(downloadFolder, in: ax, button: false) }
+        try press("返回空间总览", in: ax)
         try press("查看未归类占用", in: ax)
         _ = try eventually("the unclassified storage page") { element("未归类占用明细", in: ax, button: false) }
         _ = try eventually("the sidebar remains available") { element("应用排行", in: ax, button: true) }
@@ -471,6 +477,18 @@ private func fallbackReport(_ pid: pid_t) {
         captureWindow(pid: pid, lab: lab, filename: "Lumen-unclassified-breakdown.png")
         try press("返回空间总览", in: ax)
         _ = try eventually("back on the overview") { element("存储构成", in: ax, button: false) }
+        try press("查看其他文件", in: ax)
+        _ = try eventually("the other files detail page") { element("其他文件明细", in: ax, button: false) }
+        try press("依赖与包缓存", in: ax)
+        let packageFolder = (lab.appendingPathComponent("home/.pub-cache").path as NSString).abbreviatingWithTildeInPath
+        _ = try eventually("the expanded package cache directory") { element(packageFolder, in: ax, button: false) }
+        captureWindow(pid: pid, lab: lab, filename: "Lumen-other-files-breakdown.png")
+        try press("返回空间总览", in: ax)
+        try press("查看文档", in: ax)
+        _ = try eventually("the documents detail page") { element("文档明细", in: ax, button: false) }
+        try press("PDF", in: ax)
+        _ = try eventually("the full disk indexed PDF folder") { element(pdfFolder, in: ax, button: false) }
+        try press("返回空间总览", in: ax)
         try press("应用排行", in: ax)
         _ = try eventually("the installed application row") { element("Sample Studio", in: ax, button: false) }
         _ = try eventually("the application Finder action") { element("打开目录", in: ax, button: true) }

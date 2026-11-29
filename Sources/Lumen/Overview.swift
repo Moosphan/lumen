@@ -42,7 +42,8 @@ struct SpaceOverview: View {
     let review: (String) -> Void
     let applications: () -> Void
     let workspaces: () -> Void
-    let unclassified: (Bool) -> Void
+    let openCategory: (InventoryCategory) -> Void
+    let scanDisk: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var highlighted: String?
     var body: some View {
@@ -65,11 +66,11 @@ struct SpaceOverview: View {
                         ProgressView().controlSize(.small)
                         Button("停止盘点") { store.cancelDiskUsage() }
                     } else if disk != nil && !store.needsDiskAccess {
-                        Button("盘点启动盘分类") { unclassified(true) }
+                        Button("盘点启动盘分类", action: scanDisk)
                             .disabled(!store.busy.isEmpty)
                     }
                     if store.diskUsage?["unclassified_details"] != nil && !categories.contains(where: { $0.id == "unclassified" }) {
-                        Button("查看补查明细") { unclassified(false) }
+                        Button("查看补查明细") { openCategory(InventoryCategory(id: "unclassified", amount: 0)) }
                     }
                 }
                 if categories.isEmpty {
@@ -96,7 +97,7 @@ struct SpaceOverview: View {
                                     .lineLimit(1).minimumScaleFactor(0.68)
                                 Text(current?.label ?? (disk == nil ? "已盘点占用" : "启动盘已用"))
                                     .font(.caption).foregroundStyle(.secondary)
-                            }.padding(16)
+                            }.padding(16).transaction { $0.animation = nil }
                         }
                         .frame(width: 168, height: 168).padding(10)
                         .accessibilityHidden(true)
@@ -152,30 +153,23 @@ struct SpaceOverview: View {
         }
     }
 
-    @ViewBuilder
     private func legendEntry(_ category: InventoryCategory, total: Int64) -> some View {
-        let actionable = category.id == "unclassified"
-        let row = HStack(spacing: 8) {
-            Circle().fill(category.color).frame(width: 8, height: 8)
-            Text(category.label).lineLimit(1)
-            Spacer(minLength: 6)
-            Text(bytes(category.amount)).foregroundStyle(.secondary)
-            Text(share(category.amount, total: total))
-                .frame(width: 54, alignment: .trailing)
-            if actionable { Image(systemName: "chevron.right").foregroundStyle(lilac) }
-            else { Color.clear.frame(width: 8) }
+        Button { openCategory(category) } label: {
+            HStack(spacing: 8) {
+                Circle().fill(category.color).frame(width: 8, height: 8)
+                Text(category.label).lineLimit(1)
+                Spacer(minLength: 6)
+                Text(bytes(category.amount)).foregroundStyle(.secondary)
+                Text(share(category.amount, total: total)).frame(width: 54, alignment: .trailing)
+                Image(systemName: "chevron.right").foregroundStyle(lilac)
+            }
+            .font(.system(size: 12)).monospacedDigit()
+            .padding(.vertical, 5).padding(.horizontal, 8)
+            .contentShape(Rectangle())
         }
-        .font(.system(size: 12)).monospacedDigit()
-        .padding(.vertical, 5).padding(.horizontal, 8)
-        .contentShape(Rectangle())
-        if actionable {
-            Button { unclassified(false) } label: { row }
-                .buttonStyle(.plain)
-                .accessibilityLabel("查看未归类占用")
-                .accessibilityValue(bytes(category.amount))
-        } else {
-            row.accessibilityElement(children: .combine)
-        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("查看\(category.label)")
+        .accessibilityValue(bytes(category.amount))
     }
 
     private func share(_ amount: Int64, total: Int64) -> String {

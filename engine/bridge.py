@@ -58,9 +58,9 @@ def limited_inventory(home):
     report = {"disk_access": "limited", "apps": list(apps.values()), "files": [], "local_locations": []}
     local.summarize(report)
     try:
-        report["disk_usage"] = disk_usage.overview(report, home, True)
+        report["disk_usage"] = disk_usage.overview(report, home, True, details=True)
     except OSError:
-        pass
+        report["category_details"] = disk_usage.indexed_details(report, home, True)
     report["agent_inventory"] = local.agent_inventory({**report, "issues": [], "projects": {}})
     return report
 

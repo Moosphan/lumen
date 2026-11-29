@@ -1,7 +1,9 @@
+import AppKit
 import SwiftUI
 
-struct UnclassifiedUsageDetail: View {
+struct StorageUsageDetail: View {
     @ObservedObject var store: Store
+    let category: InventoryCategory
     @State private var byCategory = true
     @State private var collapsedGroups: Set<String> = []
     @State private var expandedTypes: Set<String> = []
@@ -9,17 +11,74 @@ struct UnclassifiedUsageDetail: View {
     private var scanning: Bool { store.busy == "scan_disk_usage" }
 
     var body: some View {
+        if category.id == "unclassified" {
+            unclassified
+        } else {
+            categoryDetail
+        }
+    }
+
+    private var unclassified: some View {
         let details = store.diskUsage?["unclassified_details"] as? Object
-        VStack(alignment: .leading, spacing: 18) {
+        return VStack(alignment: .leading, spacing: 18) {
             summary(details)
             if let details {
                 if details.number("found_bytes") > 0 {
-                    breakdown(details)
+                    breakdown(details, grouped: true)
                 } else {
                     ContentPlaceholder(icon: "folder", title: "本次没有补查到文件",
                                        message: "其余占用以启动盘容量差额显示。")
                 }
                 coverage(details)
+            }
+        }
+    }
+
+    private var categoryDetail: some View {
+        let details = store.diskCategoryDetails?[category.id] as? Object
+        return VStack(alignment: .leading, spacing: 18) {
+            Panel {
+                HStack(spacing: 24) {
+                    metric("占用空间", amount: details?.number("bytes") ?? category.amount)
+                    if let details {
+                        Divider().frame(height: 34)
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("已盘点项目").font(.caption).foregroundStyle(.secondary)
+                            Text(details.number("count").formatted()).font(.title.weight(.semibold)).monospacedDigit()
+                        }
+                    }
+                }
+                Text(category.id == "macos"
+                     ? "来自启动盘 macOS 系统卷的整体用量。"
+                     : (store.diskUsage == nil ? "来自已有的扫描索引。" : "来自已完成的启动盘盘点，按实际分配空间统计。"))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if category.id == "macos" {
+                Panel {
+                    Label("macOS 系统卷", systemImage: "internaldrive").font(.headline)
+                    Text("系统卷以卷为单位统计。这里可在 Finder 中查看系统目录。")
+                        .font(.callout).foregroundStyle(.secondary)
+                    Button("查看系统目录") { NSWorkspace.shared.open(URL(fileURLWithPath: "/System")) }
+                }
+            } else if let details {
+                breakdown(details, grouped: false)
+            } else if store.needsDiskAccess {
+                ContentPlaceholder(icon: "lock.shield", title: "当前访问范围有限",
+                                   message: "开启完全磁盘访问权限后，重新扫描可查看此分类。")
+            } else if let error = store.diskCategoryError {
+                Panel {
+                    Text(error).foregroundStyle(.secondary)
+                    Button("重试") { store.loadDiskCategoryDetails(retry: true) }.disabled(!store.busy.isEmpty)
+                }
+            } else if store.diskCategoryDetails != nil {
+                ContentPlaceholder(icon: "folder", title: "暂无可展开的位置", message: "重新盘点后可刷新该分类。")
+            } else {
+                Panel {
+                    HStack(spacing: 9) {
+                        ProgressView().controlSize(.small)
+                        Text("正在读取盘点明细…")
+                    }.font(.callout).foregroundStyle(.secondary)
+                }
             }
         }
     }
@@ -74,7 +133,7 @@ struct UnclassifiedUsageDetail: View {
         }
     }
 
-    private func breakdown(_ details: Object) -> some View {
+    private func breakdown(_ details: Object, grouped: Bool) -> some View {
         Panel {
             HStack {
                 Label("占用细分", systemImage: "list.bullet.indent").font(.headline)
@@ -86,11 +145,13 @@ struct UnclassifiedUsageDetail: View {
             }
             LazyVStack(alignment: .leading, spacing: 0) {
                 Divider()
-                if byCategory {
+                if byCategory && grouped {
                     ForEach(details.rows("categories"), id: \.detailCategory) { group in
                         categoryRows(group)
                         Divider()
                     }
+                } else if byCategory {
+                    typeRows(details, indent: 0)
                 } else {
                     ForEach(details.rows("locations"), id: \.detailPath) { item in
                         locationRow(item, indent: 0)
@@ -110,19 +171,23 @@ struct UnclassifiedUsageDetail: View {
                 if expanded { collapsedGroups.insert(id) } else { collapsedGroups.remove(id) }
             }
             if expanded {
-                ForEach(group.rows("subcategories"), id: \.detailCategory) { kind in
-                    let type = kind.string("id")
-                    let key = "\(id)/\(type)"
-                    let showLocations = expandedTypes.contains(key)
-                    expansionRow(Self.typeNames[type] ?? "其他文件", item: kind,
-                                 expanded: showLocations, color: nil, indent: 20) {
-                        if showLocations { expandedTypes.remove(key) } else { expandedTypes.insert(key) }
-                    }
-                    if showLocations {
-                        ForEach(kind.rows("locations"), id: \.detailPath) { item in
-                            locationRow(item, indent: 42)
-                        }
-                    }
+                typeRows(group, indent: 20)
+            }
+        }
+    }
+
+    private func typeRows(_ group: Object, indent: CGFloat) -> some View {
+        ForEach(group.rows("subcategories"), id: \.detailCategory) { kind in
+            let type = kind.string("id")
+            let key = "\(group.string("id"))/\(type)"
+            let showLocations = expandedTypes.contains(key)
+            expansionRow(Self.typeNames[type] ?? "其他文件", item: kind,
+                         expanded: showLocations, color: nil, indent: indent) {
+                if showLocations { expandedTypes.remove(key) } else { expandedTypes.insert(key) }
+            }
+            if showLocations {
+                ForEach(kind.rows("locations"), id: \.detailPath) { item in
+                    locationRow(item, indent: indent + 22)
                 }
             }
         }
@@ -152,13 +217,14 @@ struct UnclassifiedUsageDetail: View {
 
     private func locationRow(_ item: Object, indent: CGFloat) -> some View {
         let path = item.string("path")
+        let app = (path as NSString).pathExtension.caseInsensitiveCompare("app") == .orderedSame
         return HStack(spacing: 10) {
-            Image(systemName: "folder").foregroundStyle(lilac)
+            Image(systemName: app ? "macwindow" : "folder").foregroundStyle(lilac)
             Text(displayPath(path))
                 .font(.callout).lineLimit(1).truncationMode(.middle).help(path)
             Spacer(minLength: 10)
             totals(item)
-            FinderButton(path: path)
+            FinderButton(path: path, reveal: app)
         }.padding(.leading, indent).padding(.vertical, 8)
     }
 

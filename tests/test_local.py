@@ -77,6 +77,11 @@ class LocalInventoryTests(unittest.TestCase):
         usage = report["disk_usage"]
         self.assertEqual(usage["used_bytes"], usage["total_bytes"] - usage["free_bytes"])
         before = (self.state / "workspace.json").read_bytes()
+        with patch("engine.lumen.disk_usage._walk_disk", side_effect=AssertionError("must reuse the index")):
+            indexed = self.call("disk_category_details")["category_details"]
+        for category in usage["categories"]:
+            if category["id"] != "unclassified":
+                self.assertEqual(indexed[category["id"]]["bytes"], category["bytes"])
         result = self.call("scan_disk_usage")
         self.assertEqual(before, (self.state / "workspace.json").read_bytes())
         self.assertEqual(self.call("status")["scan_id"], report["scan_id"])
@@ -105,6 +110,14 @@ class LocalInventoryTests(unittest.TestCase):
         self.assertEqual(document_types["archives"]["bytes"], archive.stat().st_blocks * 512)
         self.assertEqual(groups["media"]["subcategories"][0]["id"], "video")
         self.assertEqual(groups["other"]["subcategories"][0]["id"], "dependencies")
+        breakdown = result["category_details"]
+        self.assertIn("downloads", breakdown)
+        self.assertIn("apps", breakdown)
+        for category, amount in categories.items():
+            if category != "unclassified":
+                self.assertEqual(breakdown[category]["bytes"], amount)
+                self.assertEqual(sum(item["bytes"] for item in breakdown[category]["subcategories"]), amount)
+                self.assertEqual(sum(item["bytes"] for item in breakdown[category]["locations"]), amount)
         self.assertTrue(dependencies.exists())
 
     def test_disk_classification_retains_siblings_when_directory_listing_times_out(self):

@@ -59,13 +59,13 @@ struct Workbench: View {
     @State var bucketPaths: Set<String>?
     @State var reviewPath = ""
     @State var selectedApplication: String?
-    @State private var showingUnclassified = false
+    @State private var selectedCategory: InventoryCategory?
     @State var verdict = ""
     @AppStorage("scheduledLocalInventory") var scheduled = false
     @State var lastScheduledScan = Date()
     @State var automaticConfirmation = false
     let ticker = Timer.publish(every: 60, on: .main, in: .common).autoconnect()
-    private var onUnclassifiedPage: Bool { page == .home && showingUnclassified }
+    private var onCategoryPage: Bool { page == .home && selectedCategory != nil }
     func review(owner: String = "", project: String = "", verdict: String = "") {
         self.owner = owner
         self.project = project
@@ -89,7 +89,7 @@ struct Workbench: View {
                     }
                     Button {
                         selectedApplication = nil
-                        showingUnclassified = false
+                        selectedCategory = nil
                         if link == .review { review() } else { page = link }
                     } label: {
                         Label(link.rawValue, systemImage: link.icon)
@@ -101,10 +101,10 @@ struct Workbench: View {
                 Spacer()
                 Divider()
                 if store.fixtureState != nil {
-                    Button("返回本机工作区") { store.exitFixture(); showingUnclassified = false; page = .home }
+                    Button("返回本机工作区") { store.exitFixture(); selectedCategory = nil; page = .home }
                         .disabled(!store.busy.isEmpty)
                 } else {
-                    Button("创建演练样本") { store.fixture(); showingUnclassified = false; page = .home }
+                    Button("创建演练样本") { store.fixture(); selectedCategory = nil; page = .home }
                         .disabled(!store.busy.isEmpty).buttonStyle(.plain).foregroundStyle(.secondary)
                 }
             }.padding(16).frame(width: 180).background(Color.black.opacity(0.15))
@@ -115,9 +115,9 @@ struct Workbench: View {
                         ScrollView {
                             VStack(alignment: .leading, spacing: 16) {
                                 VStack(alignment: .leading, spacing: 14) {
-                                    if onUnclassifiedPage {
+                                    if onCategoryPage {
                                         Button {
-                                            showingUnclassified = false
+                                            selectedCategory = nil
                                         } label: {
                                             Label("返回空间总览", systemImage: "chevron.left")
                                         }.buttonStyle(.link).keyboardShortcut(.cancelAction)
@@ -125,7 +125,7 @@ struct Workbench: View {
                                     HStack {
                                         Text(pageTitle).font(.system(size: 32, weight: .semibold))
                                         Spacer()
-                                        if !onUnclassifiedPage && (page == .home || page == .scopes)
+                                        if !onCategoryPage && (page == .home || page == .scopes)
                                             && (!store.needsDiskAccess || store.fixtureState != nil) {
                                             scanControl
                                         }
@@ -138,14 +138,14 @@ struct Workbench: View {
                                         Button("取消扫描") { store.cancelScan() }.buttonStyle(.link)
                                     }.foregroundStyle(.secondary)
                                 }
-                                if store.needsDiskAccess && store.fixtureState == nil && !onUnclassifiedPage {
+                                if store.needsDiskAccess && store.fixtureState == nil && !onCategoryPage {
                                     diskAccessPanel
                                 }
                                 if !store.needsDiskAccess || store.fixtureState != nil || page == .home || page == .apps {
                                     switch page {
                                     case .home:
-                                        if onUnclassifiedPage {
-                                            UnclassifiedUsageDetail(store: store)
+                                        if let category = selectedCategory {
+                                            StorageUsageDetail(store: store, category: category).id(category.id)
                                         } else {
                                             home
                                         }
@@ -181,7 +181,7 @@ struct Workbench: View {
                                 }
                             }.padding(26).frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .onChange(of: showingUnclassified) { _ in
+                        .onChange(of: selectedCategory?.id) { _ in
                             scroll.scrollTo("workspace-heading", anchor: .top)
                         }
                     }
@@ -191,13 +191,17 @@ struct Workbench: View {
         .task { startInventory() }
         .onReceive(ticker) { now in
             guard scheduled, !store.needsDiskAccess, store.fixtureState == nil, now.timeIntervalSince(lastScheduledScan) >= 900, page == .home,
-                  !showingUnclassified, store.busy.isEmpty, NSApp.isActive, store.error == nil,
+                  !onCategoryPage, store.busy.isEmpty, NSApp.isActive, store.error == nil,
                   NSApp.modalWindow == nil, NSApp.keyWindow?.attachedSheet == nil else { return }
             lastScheduledScan = now
             store.scanLocal(deep: deep)
         }
         .onChange(of: store.busy) { command in
             if command == "scan" || command == "scan_local" { lastScheduledScan = Date() }
+            if command.isEmpty, onCategoryPage, let category = selectedCategory,
+               category.id != "unclassified" && category.id != "macos" {
+                store.loadDiskCategoryDetails()
+            }
         }
         .sheet(item: $store.result) { report in ResultSheet(report: report) }
         .alert("操作未完成", isPresented: Binding(get: { store.error != nil }, set: { if !$0 { store.error = nil } })) {
@@ -206,7 +210,7 @@ struct Workbench: View {
     }
 
     private var pageTitle: String {
-        if onUnclassifiedPage { return "未归类占用明细" }
+        if page == .home, let category = selectedCategory { return "\(category.label)明细" }
         if page == .apps && selectedApplication != nil { return "应用清理详情" }
         return page.rawValue
     }
@@ -252,11 +256,16 @@ struct Workbench: View {
     var home: some View {
         SpaceOverview(store: store, review: { review(verdict: $0) },
                       applications: { page = .apps }, workspaces: { page = .agents },
-                      unclassified: { refresh in
-                          showingUnclassified = true
-                          if (refresh || store.diskUsage == nil) && !store.needsDiskAccess {
-                              store.call("scan_disk_usage")
+                      openCategory: { category in
+                          selectedCategory = category
+                          if category.id == "unclassified" {
+                              if store.diskUsage == nil && !store.needsDiskAccess { store.call("scan_disk_usage") }
+                          } else if category.id != "macos" {
+                              store.loadDiskCategoryDetails()
                           }
+                      }, scanDisk: {
+                          selectedCategory = InventoryCategory(id: "unclassified", amount: 0)
+                          store.call("scan_disk_usage")
                       })
     }
 

@@ -57,6 +57,8 @@ func resource(_ name: String, source: String) -> URL? {
     @Published private(set) var needsDiskAccess = false
     @Published private(set) var diskUsage: Object?
     @Published private(set) var diskUsageError: String?
+    @Published private var indexedDiskDetails: Object?
+    @Published private(set) var diskCategoryError: String?
     @Published var result: ActionResult?
     @Published private(set) var fixtureState: URL?
     @Published var generation = 0
@@ -66,6 +68,19 @@ func resource(_ name: String, source: String) -> URL? {
     var scanning: Bool { busy == "scan" || busy == "scan_local" }
     var projects: [String: [String]] { data["projects"] as? [String: [String]] ?? [:] }
     var duplicates: [String: [String]] { data["duplicates"] as? [String: [String]] ?? [:] }
+    var diskCategoryDetails: Object? {
+        (diskUsage?["category_details"] as? Object)
+            ?? ((data["disk_usage"] as? Object)?["category_details"] as? Object)
+            ?? (data["category_details"] as? Object)
+            ?? indexedDiskDetails
+    }
+
+    func loadDiskCategoryDetails(retry: Bool = false) {
+        guard busy.isEmpty, diskCategoryDetails == nil, !needsDiskAccess,
+              retry || diskCategoryError == nil else { return }
+        diskCategoryError = nil
+        call("disk_category_details")
+    }
 
     func call(_ command: String, _ args: Object = [:], done: ((Object) -> Void)? = nil) {
         guard busy.isEmpty else { return }
@@ -105,7 +120,7 @@ func resource(_ name: String, source: String) -> URL? {
                 task.waitUntilExit()
                 let envelope = (try? JSONSerialization.jsonObject(with: reply)) as? Object
                 let dashboard = envelope?["data"] as? Object
-                let standalone = ["fixture", "size_tree", "scan_disk_usage", "docker_cache_usage", "model_runtime", "model_recovery_options", "model_recover",
+                let standalone = ["fixture", "size_tree", "scan_disk_usage", "disk_category_details", "docker_cache_usage", "model_runtime", "model_recovery_options", "model_recover",
                                   "model_pin", "model_forget",
                                   "mcp_pending", "mcp_decline"].contains(command)
                 let presentation = standalone
@@ -126,6 +141,7 @@ func resource(_ name: String, source: String) -> URL? {
                           let dashboard else {
                         let message = envelope?["error"] as? String ?? "本地引擎未能完成操作（退出码 \(task.terminationStatus)）。"
                         if command == "scan_disk_usage" { self.diskUsageError = message }
+                        else if command == "disk_category_details" { self.diskCategoryError = message }
                         else { self.error = message }
                         return
                     }
@@ -133,12 +149,17 @@ func resource(_ name: String, source: String) -> URL? {
                         self.needsDiskAccess = dashboard.string("disk_access") == "limited"
                     }
                     if let presentation {
-                        if command != "status" { self.diskUsage = nil }
+                        if command != "status" || self.data.string("scan_id") != dashboard.string("scan_id") {
+                            self.diskUsage = nil
+                            self.indexedDiskDetails = nil
+                            self.diskCategoryError = nil
+                        }
                         self.data = dashboard
                         self.inventory = presentation
                         self.generation += 1
                     }
                     if command == "scan_disk_usage" { self.diskUsage = dashboard }
+                    if command == "disk_category_details" { self.indexedDiskDetails = dashboard["category_details"] as? Object ?? [:] }
                     if !standalone && command != "status" {
                         if dashboard["mcp_startup_deferred"] as? Bool == true {
                             self.notice = "保留了待处理 MCP 草案关联的扫描结果。"
@@ -234,6 +255,8 @@ func resource(_ name: String, source: String) -> URL? {
         guard busy.isEmpty else { return }
         fixtureState = nil
         diskUsage = nil
+        indexedDiskDetails = nil
+        diskCategoryError = nil
         data = [:]
         inventory = InventoryPresentation()
         if needsDiskAccess { call("scan_local", ["startup": true]) }
@@ -247,6 +270,8 @@ func resource(_ name: String, source: String) -> URL? {
         } ?? FileManager.default.temporaryDirectory
         fixtureState = base.appendingPathComponent("Lumen-State-" + UUID().uuidString)
         diskUsage = nil
+        indexedDiskDetails = nil
+        diskCategoryError = nil
         data = [:]
         inventory = InventoryPresentation()
         call("fixture") { result in

@@ -7,6 +7,7 @@ from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
 
+from . import local
 from .actions import _directory
 from .scan import _kind
 
@@ -91,7 +92,7 @@ def _result(totals, total, free, *, coverage, gaps=0):
                 categories=[dict(id=kind, bytes=totals[kind]) for kind in ORDER if totals.get(kind, 0) > 0])
 
 
-def reconcile(files, apps, home, devices, scopes, *, total, free, system_bytes=0):
+def reconcile(files, apps, home, devices, scopes, *, total, free, system_bytes=0, details=False):
     classify = _classifier(home, scopes)
     identities = {}
     for row in files:
@@ -100,14 +101,23 @@ def reconcile(files, apps, home, devices, scopes, *, total, free, system_bytes=0
         key = row["dev"], row["ino"]
         if key not in identities:
             group = classify(Path(row["path"]), row["kind"], bool(row["projects"] or row["agents"]))
-            identities[key] = group, row["allocated_bytes"]
+            identities[key] = group, row
     totals = defaultdict(int)
-    for group, size in identities.values():
-        totals[group] += size
-    totals["apps"] += sum(row.get("inventory_bytes", 0) for row in apps
-                          if row.get("inventory_device") in devices and not (system_bytes and row.get("system")))
+    breakdown = UsageBreakdown(home) if details else None
+    for group, row in identities.values():
+        totals[group] += row["allocated_bytes"]
+        if breakdown is not None:
+            breakdown.add_file(group, Path(row["path"]), row["kind"], row["allocated_bytes"])
+    for app in apps:
+        if app.get("inventory_device") in devices and not (system_bytes and app.get("system")):
+            totals["apps"] += app.get("inventory_bytes", 0)
+            if breakdown is not None:
+                breakdown.add_app(app)
     totals["macos"] = system_bytes
-    return _result(totals, total, free, coverage="indexed")
+    result = _result(totals, total, free, coverage="indexed")
+    if breakdown is not None:
+        result["category_details"] = breakdown.categories()
+    return result
 
 
 def _system_used():
@@ -146,24 +156,47 @@ def _root(home, system):
     return home
 
 
-def overview(report, home, system):
-    root = _root(home, system)
-    total, free = _capacity(root)
+def _devices(root):
     devices = {root.stat().st_dev}
     if root == DATA_VOLUME:
         devices.add(Path("/").stat().st_dev)
+    return devices
+
+
+def overview(report, home, system, *, details=False):
+    root = _root(home, system)
+    total, free = _capacity(root)
     system_bytes = _system_used() if root == DATA_VOLUME else 0
-    return reconcile(report.get("files", ()), report.get("apps", ()), home, devices, _scopes(report),
-                     total=total, free=free, system_bytes=system_bytes)
+    return reconcile(report.get("files", ()), report.get("apps", ()), home, _devices(root), _scopes(report),
+                     total=total, free=free, system_bytes=system_bytes, details=details)
 
 
-def _detail_location(path, home):
-    if home in path.parents:
-        relative = path.relative_to(home)
+def indexed_details(report, home, system):
+    files, apps = report.get("files", ()), report.get("apps", ())
+    usage = report.get("disk_usage")
+    if usage:
+        system_bytes = next((item["bytes"] for item in usage["categories"] if item["id"] == "macos"), 0)
+        return reconcile(files, apps, home, _devices(_root(home, system)), _scopes(report),
+                         total=usage["total_bytes"], free=usage["free_bytes"],
+                         system_bytes=system_bytes, details=True)["category_details"]
+    breakdown = UsageBreakdown(home)
+    for group, row in local.categorized_files(files):
+        breakdown.add_file(group, Path(row["path"]), row["kind"], row["allocated_bytes"])
+    for app in apps:
+        breakdown.add_app(app)
+    return breakdown.categories()
+
+
+@lru_cache(maxsize=8192)
+def _detail_location(folder, home):
+    if folder == home or folder == folder.parent:
+        return folder
+    if home in folder.parents:
+        relative = folder.relative_to(home)
         depth = 3 if relative.parts[0] == "Library" else 2
-        return home.joinpath(*relative.parts[:min(depth, len(relative.parts) - 1)])
-    depth = 3 if path.parts[1] in ("Users", "Library", "private") else 2
-    return Path("/").joinpath(*path.parts[1:1 + min(depth, len(path.parts) - 2)])
+        return home.joinpath(*relative.parts[:depth])
+    depth = 3 if folder.parts[1] in ("Users", "Library", "private") else 2
+    return Path("/").joinpath(*folder.parts[1:1 + depth])
 
 
 def _detail_kind(path, kind, group, home):
@@ -253,9 +286,9 @@ def _walk_disk(directory, fd, device, blocked, missed, depth=0):
         missed(directory, _skip_reason(error))
 
 
-def _add_amount(records, key, size):
+def _add_amount(records, key, size, count=1):
     records[key][0] += size
-    records[key][1] += 1
+    records[key][1] += count
 
 
 def _by_size(records):
@@ -264,6 +297,43 @@ def _by_size(records):
 
 def _location_rows(records):
     return [dict(path=str(path), bytes=size, count=count) for path, (size, count) in _by_size(records)]
+
+
+class UsageBreakdown:
+    def __init__(self, home):
+        self.home = _data_path(home)
+        self.groups = defaultdict(lambda: defaultdict(lambda: defaultdict(lambda: [0, 0])))
+
+    def add_file(self, group, path, kind, size, supplement=None):
+        if size > 0:
+            path = _data_path(path)
+            subdivision = _detail_kind(path, kind, group, self.home)
+            location = _detail_location(path.parent, self.home)
+            _add_amount(self.groups[group][subdivision], location, size)
+            if supplement is not None:
+                _add_amount(supplement.groups[group][subdivision], location, size)
+
+    def add_app(self, app):
+        if app.get("inventory_bytes", 0) > 0:
+            _add_amount(self.groups["apps"]["app_bundle"], _data_path(Path(app["path"])),
+                        app["inventory_bytes"])
+
+    def categories(self):
+        categories = {}
+        for group, kinds in self.groups.items():
+            subcategories = []
+            locations = defaultdict(lambda: [0, 0])
+            for kind, records in kinds.items():
+                for path, (size, count) in records.items():
+                    _add_amount(locations, path, size, count)
+                subcategories.append(dict(id=kind, bytes=sum(size for size, _ in records.values()),
+                                          count=sum(count for _, count in records.values()),
+                                          locations=_location_rows(records)))
+            categories[group] = dict(id=group, bytes=sum(size for size, _ in locations.values()),
+                                     count=sum(count for _, count in locations.values()),
+                                     locations=_location_rows(locations),
+                                     subcategories=sorted(subcategories, key=lambda row: (-row["bytes"], row["id"])))
+        return categories
 
 
 def scan_disk(home, system, report, excluded):
@@ -277,11 +347,8 @@ def scan_disk(home, system, report, excluded):
         Path("/Library/Application Support/com.apple.TCC"),
     }
     totals = defaultdict(int)
-    found = defaultdict(lambda: [0, 0])
-    locations = defaultdict(lambda: [0, 0])
-    subdivisions = defaultdict(lambda: defaultdict(lambda: [0, 0]))
-    subdivision_locations = defaultdict(lambda: defaultdict(lambda: [0, 0]))
-    home = _data_path(home)
+    breakdown = UsageBreakdown(home)
+    supplement = UsageBreakdown(home)
     links = set()
     skipped = defaultdict(int)
     examples = defaultdict(list)
@@ -309,32 +376,25 @@ def scan_disk(home, system, report, excluded):
                 group = classify(path, kind)
                 size = info.st_blocks * 512
                 totals[group] += size
-                if key in indexed:
-                    continue
-                if group == "apps" and any(parent in indexed_apps for parent in path.parents):
-                    continue
-                subdivision = _detail_kind(path, kind, group, home)
-                location = _detail_location(path, home)
-                _add_amount(found, group, size)
-                _add_amount(locations, location, size)
-                _add_amount(subdivisions[group], subdivision, size)
-                _add_amount(subdivision_locations[group, subdivision], location, size)
+                already_indexed = key in indexed or (
+                    group == "apps" and any(parent in indexed_apps for parent in path.parents))
+                breakdown.add_file(group, path, kind, size, None if already_indexed else supplement)
         total, free = _capacity(root)
     except OSError as error:
         raise ValueError("暂时无法读取启动盘数据卷，请稍后重新盘点。") from error
     if root == DATA_VOLUME:
         totals["macos"] = _system_used()
     result = _result(totals, total, free, coverage="disk", gaps=sum(skipped.values()))
+    result["category_details"] = breakdown.categories()
+    found = sorted(supplement.categories().values(), key=lambda row: (-row["bytes"], row["id"]))
+    locations = defaultdict(lambda: [0, 0])
+    for category in found:
+        for item in category.pop("locations"):
+            _add_amount(locations, item["path"], item["bytes"], item["count"])
     result["unclassified_details"] = dict(
-        found_bytes=sum(size for size, _ in found.values()),
+        found_bytes=sum(row["bytes"] for row in found),
         remaining_bytes=max(0, result["used_bytes"] - result["classified_bytes"]),
-        categories=[
-            dict(id=group, bytes=size, count=count, subcategories=[
-                dict(id=kind, bytes=amount, count=items,
-                     locations=_location_rows(subdivision_locations[group, kind]))
-                for kind, (amount, items) in _by_size(subdivisions[group])
-            ]) for group, (size, count) in _by_size(found)
-        ],
+        categories=found,
         locations=_location_rows(locations),
         skipped_reasons=dict(skipped),
         skipped_locations=[item for reason in sorted(examples) for item in examples[reason]],
