@@ -44,6 +44,8 @@ jobs:
         run: ./scripts/test-isolated.sh
       - name: Exercise Swift to Python workflow in isolation
         run: ./tests/native/smoke.sh
+      - name: Verify real npm cache restore offline
+        run: /usr/bin/python3 -B tests/native/npm-cache.py
       - name: Package and verify the local app
         run: /usr/bin/python3 scripts/package.py
       - name: Verify packaged UI on a disposable runner

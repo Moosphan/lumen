@@ -13,7 +13,7 @@ from pathlib import Path
 
 from . import actions, agent_events, app_cleanup, developer_caches, docker_cache, integrations, local, macmanage
 from . import chromium_cache, kiro_cli, mcp_review, model_inventory, model_recovery, model_runtime, space_tree, task_closeout, trae_cli
-from . import disk_usage, growth
+from . import apfs_layout, disk_usage, growth
 from .fixture import create_fixture
 from .scan import SYSTEM_ROOTS, _under, scan
 
@@ -781,6 +781,8 @@ def dispatch(state, request, local_home=None, include_system=False, *, cancel=No
     if not isinstance(request, dict):
         raise ValueError("需要 JSON 对象")
     cmd = request.get("cmd")
+    if cmd == "startup_disk_layout":
+        return apfs_layout.startup_layout(include_system)
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     if state.is_symlink() or state.stat().st_uid != os.getuid() or state.stat().st_mode & 0o077:
         raise ValueError("状态目录必须为当前用户所有，仅本人可读写")

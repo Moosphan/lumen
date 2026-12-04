@@ -56,6 +56,7 @@ func resource(_ name: String, source: String) -> URL? {
     @Published var error: String?
     @Published private(set) var needsDiskAccess = false
     @Published private(set) var diskUsage: Object?
+    @Published private(set) var startupDiskLayout: Object?
     @Published private(set) var diskUsageError: String?
     @Published private var indexedDiskDetails: Object?
     @Published private(set) var diskCategoryError: String?
@@ -120,7 +121,7 @@ func resource(_ name: String, source: String) -> URL? {
                 task.waitUntilExit()
                 let envelope = (try? JSONSerialization.jsonObject(with: reply)) as? Object
                 let dashboard = envelope?["data"] as? Object
-                let standalone = ["fixture", "size_tree", "scan_disk_usage", "disk_category_details", "session_cleanup_draft",
+                let standalone = ["fixture", "size_tree", "scan_disk_usage", "disk_category_details", "startup_disk_layout", "session_cleanup_draft",
                                   "docker_cache_usage", "model_runtime", "model_recovery_options", "model_recover",
                                   "model_pin", "model_forget",
                                   "mcp_pending", "mcp_decline"].contains(command)
@@ -160,6 +161,7 @@ func resource(_ name: String, source: String) -> URL? {
                         self.generation += 1
                     }
                     if command == "scan_disk_usage" { self.diskUsage = dashboard }
+                    if command == "startup_disk_layout" { self.startupDiskLayout = dashboard }
                     if command == "disk_category_details" { self.indexedDiskDetails = dashboard["category_details"] as? Object ?? [:] }
                     if !standalone && command != "status" {
                         if dashboard["mcp_startup_deferred"] as? Bool == true {
@@ -256,6 +258,7 @@ func resource(_ name: String, source: String) -> URL? {
         guard busy.isEmpty else { return }
         fixtureState = nil
         diskUsage = nil
+        startupDiskLayout = nil
         indexedDiskDetails = nil
         diskCategoryError = nil
         data = [:]
@@ -271,6 +274,7 @@ func resource(_ name: String, source: String) -> URL? {
         } ?? FileManager.default.temporaryDirectory
         fixtureState = base.appendingPathComponent("Lumen-State-" + UUID().uuidString)
         diskUsage = nil
+        startupDiskLayout = nil
         indexedDiskDetails = nil
         diskCategoryError = nil
         data = [:]

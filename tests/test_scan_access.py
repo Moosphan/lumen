@@ -81,6 +81,12 @@ class ScanAccessTests(unittest.TestCase):
         preflight.assert_not_called()
         dispatch.assert_called_once()
 
+    def test_apfs_metadata_does_not_probe_full_disk_access(self):
+        reply, preflight, dispatch = self.call("startup_disk_layout")
+        self.assertTrue(reply["ok"])
+        preflight.assert_not_called()
+        dispatch.assert_called_once()
+
     def test_permission_probe_uses_real_read_access_to_the_trash(self):
         trash = self.home / '.Trash'
         with patch.object(bridge.sys, 'platform', 'darwin'):

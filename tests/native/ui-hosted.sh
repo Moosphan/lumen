@@ -25,6 +25,20 @@ mkdir -m 700 "$lab/tmp"
 export LUMEN_STATE_DIR="$lab/workspace-state" TMPDIR="$lab/tmp"
 export LUMEN_INVENTORY_HOME="$lab/home"
 /usr/bin/python3 -B - <<'PY'
+# Verify the OS plist contract on the disposable runner. This reads volume
+# metadata only, while the app launched below stays scoped to the fixture.
+from engine.lumen.apfs_layout import startup_layout
+
+layout = startup_layout(True)
+if layout.get("status") != "ok":
+    raise SystemExit("The hosted Mac did not return a readable startup APFS layout.")
+volumes = layout["volumes"]
+data = [volume for volume in volumes if volume["scope"] == "data"]
+if len(data) != 1 or data[0]["used_bytes"] is None:
+    raise SystemExit("The hosted APFS layout lacks Data volume capacity.")
+print("Hosted APFS container and Data volume metadata verified using diskutil.")
+PY
+/usr/bin/python3 -B - <<'PY'
 import gzip
 import os
 import json

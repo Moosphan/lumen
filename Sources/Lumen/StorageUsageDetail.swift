@@ -22,6 +22,7 @@ struct StorageUsageDetail: View {
         let details = store.diskUsage?["unclassified_details"] as? Object
         return VStack(alignment: .leading, spacing: 18) {
             summary(details)
+            APFSLayoutPanel(store: store)
             if let details {
                 if details.number("found_bytes") > 0 {
                     breakdown(details, grouped: true)
@@ -54,6 +55,7 @@ struct StorageUsageDetail: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             if category.id == "macos" {
+                APFSLayoutPanel(store: store)
                 Panel {
                     Label("macOS 系统卷", systemImage: "internaldrive").font(.headline)
                     Text("系统卷以卷为单位统计。这里可在 Finder 中查看系统目录。")
@@ -300,7 +302,124 @@ struct StorageUsageDetail: View {
     ]
 }
 
+private struct APFSLayoutPanel: View {
+    @ObservedObject var store: Store
+
+    var body: some View {
+        let layout = store.startupDiskLayout
+        if store.fixtureState == nil {
+            Panel {
+                HStack {
+                    Label("APFS 卷与快照", systemImage: "externaldrive.connected.to.line.below").font(.headline)
+                    Spacer()
+                    if store.busy == "startup_disk_layout" { ProgressView().controlSize(.small) }
+                    Button(layout == nil ? "读取 APFS 信息" : "刷新 APFS 信息") {
+                        store.call("startup_disk_layout")
+                    }.disabled(!store.busy.isEmpty)
+                }
+                if let layout {
+                    switch layout.string("status") {
+                    case "ok":
+                        layoutContents(layout)
+                    case "isolated":
+                        Text("隔离环境不读取启动盘 APFS 信息。").font(.callout).foregroundStyle(.secondary)
+                    default:
+                        Text("暂时无法读取启动盘 APFS 容器信息。").font(.callout).foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text("查看启动盘容器内的系统卷、数据卷、辅助卷和快照。")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private func layoutContents(_ layout: Object) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("启动容器 \(layout.string("container"))").font(.callout.weight(.medium))
+                Spacer()
+                if let total = layout["total_bytes"] as? NSNumber, let free = layout["free_bytes"] as? NSNumber {
+                    Text("\(bytes(free.int64Value)) 可用 / \(bytes(total.int64Value))")
+                        .font(.callout).monospacedDigit()
+                }
+            }
+            Text("容器内各卷共享可用空间。卷占用与快照数字可能重叠，盘点差额仍单独统计。")
+                .font(.caption).foregroundStyle(.secondary)
+            if layout.number("observed_at") > 0 {
+                let date = Date(timeIntervalSince1970: Double(layout.number("observed_at")))
+                Text("读取于 \(date.formatted(date: .omitted, time: .shortened))")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            ForEach(layout.rows("volumes"), id: \.apfsDevice) { volume in
+                Divider()
+                volumeRow(volume)
+            }
+        }
+    }
+
+    private func volumeRow(_ volume: Object) -> some View {
+        let snapshots = volume.rows("snapshots")
+        let name = volume.string("name")
+        let scope = volume.string("scope")
+        let roles = volume.paths("roles").map { Self.roleNames[$0] ?? $0 }.joined(separator: "、")
+        let role = scope == "data" ? "启动数据卷" : scope == "system" ? "启动系统卷" : roles.isEmpty ? "同容器其他卷" : roles
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Image(systemName: "internaldrive").foregroundStyle(lilac)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(name.isEmpty ? volume.apfsDevice : name).font(.callout.weight(.medium))
+                    Text("\(role) · \(volume.apfsDevice)").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                if let amount = volume["used_bytes"] as? NSNumber {
+                    Text(bytes(amount.int64Value)).monospacedDigit()
+                } else {
+                    Text("占用未报告").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            if !snapshots.isEmpty {
+                DisclosureGroup("\(volume.number("snapshot_count").formatted()) 份快照") {
+                    VStack(alignment: .leading, spacing: 7) {
+                        ForEach(snapshots.indices, id: \.self) { index in
+                            snapshotRow(snapshots[index], index: index)
+                        }
+                        if volume.number("snapshot_count") > Int64(snapshots.count) {
+                            Text("显示系统返回的前 \(snapshots.count) 份快照。").font(.caption)
+                        }
+                    }.padding(.top, 6)
+                }.font(.caption).padding(.leading, 24)
+            } else if scope != "auxiliary" {
+                Text(volume.string("snapshot_status") == "ok" ? "此卷未报告快照" : "快照信息暂不可读")
+                    .font(.caption).foregroundStyle(.secondary).padding(.leading, 24)
+            }
+        }
+    }
+
+    private func snapshotRow(_ item: Object, index: Int) -> some View {
+        let name = item.string("name")
+        return HStack {
+            Text(name.isEmpty ? "快照 \(index + 1)" : name).lineLimit(1).truncationMode(.middle).help(name)
+            Spacer(minLength: 12)
+            if let purgeable = item["purgeable"] as? Bool {
+                Text(purgeable ? "系统标记可清除" : "系统标记保留")
+            }
+            if let privateBytes = item["private_bytes"] as? NSNumber {
+                Text("独占 \(bytes(privateBytes.int64Value))").monospacedDigit()
+            } else {
+                Text("独占容量未报告")
+            }
+        }.font(.caption).foregroundStyle(.secondary)
+    }
+
+    private static let roleNames = [
+        "Data": "数据卷", "System": "系统卷", "Preboot": "预启动卷", "Recovery": "恢复卷",
+        "VM": "虚拟内存卷", "Update": "更新卷", "Backup": "备份卷",
+    ]
+}
+
 private extension Object {
+    var apfsDevice: String { string("device") }
     var detailPath: String { string("path") }
     var detailCategory: String { string("id") }
 }

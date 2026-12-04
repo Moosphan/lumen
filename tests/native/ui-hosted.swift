@@ -482,6 +482,10 @@ private func fallbackReport(_ pid: pid_t) {
         _ = try eventually("the directory for the expanded PDF category") {
             element(pdfFolder, in: ax, button: false)
         }
+        try press("读取 APFS 信息", in: ax)
+        _ = try eventually("APFS metadata stays isolated in the test workspace") {
+            element("隔离环境不读取启动盘 APFS 信息。", in: ax, button: false)
+        }
         captureWindow(pid: pid, lab: lab, filename: "Lumen-unclassified-breakdown.png")
         try press("返回空间总览", in: ax)
         _ = try eventually("back on the overview") { element("存储构成", in: ax, button: false) }

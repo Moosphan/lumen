@@ -90,7 +90,7 @@ def main():
         fixture_home = os.environ.get("LUMEN_INVENTORY_HOME") if os.environ.get("LUMEN_STATE_DIR") else None
         home = Path(fixture_home).resolve() if fixture_home else Path.home()
         command = request.get("cmd") if isinstance(request, dict) else None
-        if native and not fixture_home and command not in (None, "fixture") and not has_full_disk_access(home):
+        if native and not fixture_home and command not in (None, "fixture", "startup_disk_layout") and not has_full_disk_access(home):
             if command == "scan_local":
                 result = {"ok": True, "data": limited_inventory(home)}
             else:
