@@ -561,6 +561,9 @@ private func fallbackReport(_ pid: pid_t) {
         try press("完成", in: ax)
         captureWindow(pid: pid, lab: lab, filename: "Lumen-model-inventory.png")
         try press("大文件清理", in: ax)
+        _ = try eventually("capacity and ranking use the selected scope") {
+            element("盘点范围 · home", in: ax, button: false)
+        }
         let nodes = ["Documents", "Library", ".cache", "Downloads", "Movies", "Pictures"]
         _ = try eventually("space map tiles in multiple rows and columns") {
             let coordinates = nodes.compactMap { element($0, in: ax, button: true).flatMap(position) }

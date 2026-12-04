@@ -15,17 +15,47 @@ private struct SpaceNode: Identifiable {
 
 private struct SpaceLevel {
     let path: String
+    let scope: String
     let amount: Int64
+    let scopeAmount: Int64
+    let scopeGaps: Int64
+    let volume: Object?
+    let largestFiles: [SpaceNode]
     let children: [SpaceNode]
     let gaps: Int64
     let indexedAt: Date?
 
     init(_ raw: Object) {
         path = raw.string("path")
+        scope = raw.string("scope")
         amount = raw.number("bytes")
+        scopeAmount = raw.number("scope_bytes")
+        scopeGaps = raw.number("scope_gaps")
+        volume = raw["volume"] as? Object
+        largestFiles = raw.rows("largest_files").map { file in
+            var node = file
+            node["name"] = URL(fileURLWithPath: file.string("path")).lastPathComponent
+            return SpaceNode(raw: node)
+        }
         children = raw.rows("children").map(SpaceNode.init)
         gaps = raw.number("gaps")
         indexedAt = (raw["indexed_at"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) }
+    }
+}
+
+private struct MountedLocation: Identifiable, Sendable {
+    let id: String
+    let name: String
+
+    static func read() -> [MountedLocation] {
+        let keys: Set<URLResourceKey> = [.volumeNameKey, .volumeIsInternalKey, .volumeIsLocalKey]
+        let urls = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: Array(keys), options: [.skipHiddenVolumes])
+        return (urls ?? []).compactMap { url -> MountedLocation? in
+            guard url.path.hasPrefix("/Volumes/"),
+                  let info = try? url.resourceValues(forKeys: keys),
+                  info.volumeIsLocal == true, info.volumeIsInternal == false else { return nil }
+            return MountedLocation(id: url.path, name: info.volumeName ?? url.lastPathComponent)
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 }
 
@@ -43,6 +73,15 @@ struct SpaceBrowser: View {
     @State private var plan: BatchPreview?
     @State private var enrollment: String?
     @State private var rankedPreview: SpaceNode?
+    @State private var mounted: [MountedLocation] = []
+    @State private var mountedQuery = UUID()
+    @State private var pendingScope: String?
+    @State private var disconnected: String?
+    @State private var requestID = UUID()
+
+    private var listsMountedVolumes: Bool {
+        store.fixtureState == nil && ProcessInfo.processInfo.environment["LUMEN_INVENTORY_HOME"] == nil
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -68,13 +107,20 @@ struct SpaceBrowser: View {
                 } else {
                     Button { load(trail.last, refresh: true) } label: {
                         Image(systemName: "arrow.clockwise")
-                    }.help("重新盘点此目录").disabled(!store.busy.isEmpty)
+                    }.help("重新盘点当前范围").disabled(!store.busy.isEmpty || disconnected != nil)
                 }
                 if store.fixtureState == nil {
                     Menu("位置") {
                         Button("个人目录") { loadRoot(nil) }
                         Button("应用程序") { loadRoot("/Applications") }
                         Button("启动盘数据卷") { loadRoot("/System/Volumes/Data") }
+                        if !mounted.isEmpty {
+                            Section("已挂载外置卷") {
+                                ForEach(mounted) { volume in
+                                    Button(volume.name) { loadRoot(volume.id) }
+                                }
+                            }
+                        }
                         Button("选择目录或磁盘…") { chooseLocation() }
                     }.fixedSize().disabled(!store.busy.isEmpty)
                 }
@@ -83,9 +129,16 @@ struct SpaceBrowser: View {
                 if store.busy == "size_tree" {
                     ProgressView("正在打开目录…").controlSize(.small).foregroundStyle(.secondary)
                 }
+                scopeSummary(current)
                 browser(current)
-                largestFiles
-                mediaInventory
+                largestFiles(current)
+                if !current.scope.hasPrefix("/Volumes/") { mediaInventory }
+            } else if let disconnected {
+                Panel {
+                    Label("磁盘已断开", systemImage: "externaldrive.badge.xmark").font(.headline)
+                    Text(displayPath(disconnected)).font(.callout).foregroundStyle(.secondary)
+                    Button("返回个人目录") { loadRoot(nil) }.disabled(!store.busy.isEmpty)
+                }
             } else if store.busy == "size_tree" {
                 Panel {
                     ProgressView("正在统计目录与子目录的占用…").controlSize(.small)
@@ -97,11 +150,20 @@ struct SpaceBrowser: View {
                 Button("盘点个人目录") { loadRoot(nil) }.buttonStyle(.borderedProminent).disabled(!store.busy.isEmpty)
             }
         }
-        .task { if current == nil { loadRoot(nil) } }
+        .task {
+            refreshMounted()
+            if current == nil && disconnected == nil { loadRoot(nil) }
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)) { _ in
+            refreshMounted()
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didUnmountNotification)) { note in
+            volumeDidUnmount(note)
+        }
         .onDisappear { store.cancelSpaceAnalysis() }
-        .onChange(of: store.generation) { _ in
+        .onChange(of: store.data.string("scan_id")) { _ in
             levels.removeAll()
-            load(trail.last, refresh: true)
+            if current != nil { load(trail.last) }
         }
         .sheet(item: $plan) { batch in
             PreviewSheet(preview: batch) {
@@ -127,19 +189,28 @@ struct SpaceBrowser: View {
         }
     }
 
+    private func scopeSummary(_ level: SpaceLevel) -> some View {
+        HStack(spacing: 12) {
+            Label("盘点范围 · \(shortName(level.scope))", systemImage: "externaldrive")
+                .font(.callout.weight(.medium)).lineLimit(1).help(displayPath(level.scope))
+            Spacer(minLength: 6)
+            Text("已盘点 \(bytes(level.scopeAmount))")
+            if let volume = level.volume, volume.number("total_bytes") > 0 {
+                Divider().frame(height: 12)
+                Text("所在卷 \(bytes(volume.number("free_bytes"))) 可用 / \(bytes(volume.number("total_bytes")))")
+            }
+        }.font(.caption).monospacedDigit().foregroundStyle(.secondary)
+    }
+
     @ViewBuilder
-    private var largestFiles: some View {
-        let disk = store.diskUsage?.rows("largest_files")
-        let rows = (disk ?? store.data.rows("largest_files")).map { raw in
-            var named = raw
-            named["name"] = URL(fileURLWithPath: raw.string("path")).lastPathComponent
-            return SpaceNode(raw: named)
-        }
+    private func largestFiles(_ level: SpaceLevel) -> some View {
+        let rows = level.largestFiles
         if !rows.isEmpty {
             Panel {
                 DisclosureGroup("大文件排行（\(rows.count)）") {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text(disk == nil ? "按现有索引的磁盘分配量排序。" : "按启动盘盘点覆盖范围的磁盘分配量排序。")
+                        let gaps = level.scopeGaps > 0 ? " · \(level.scopeGaps.formatted()) 处未读取或位于其他卷" : ""
+                        Text("当前盘点范围 · \(displayPath(level.scope))\(gaps)")
                             .font(.caption).foregroundStyle(.secondary)
                         ForEach(rows) { file in
                             HStack(spacing: 10) {
@@ -304,7 +375,11 @@ struct SpaceBrowser: View {
     }
 
     private func loadRoot(_ path: String?) {
+        guard store.busy.isEmpty else { return }
         levels.removeAll()
+        current = nil
+        trail = []
+        disconnected = nil
         load(path, nextTrail: [])
     }
 
@@ -333,11 +408,16 @@ struct SpaceBrowser: View {
         }
         var request: Object = ["refresh": refresh]
         if let path { request["path"] = path }
+        let scope = requestedTrail.first ?? path
+        if let scope { request["scope"] = scope }
+        let id = UUID()
+        requestID = id
+        pendingScope = scope
         store.call("size_tree", request) { value in
+            guard requestID == id else { return }
+            pendingScope = nil
             let level = SpaceLevel(value)
-            if refresh {
-                levels = levels.filter { key, _ in key != level.path && !key.hasPrefix(level.path + "/") }
-            }
+            if refresh || current?.indexedAt != level.indexedAt { levels.removeAll() }
             if levels.count >= 16, let expired = levels.keys.first(where: { !requestedTrail.contains($0) }) {
                 levels.removeValue(forKey: expired)
             }
@@ -350,6 +430,37 @@ struct SpaceBrowser: View {
         trail = requestedTrail.last == level.path ? requestedTrail : [level.path]
         current = level
         didOpenLevel()
+    }
+
+    private func refreshMounted() {
+        guard listsMountedVolumes else { return }
+        let id = UUID()
+        mountedQuery = id
+        Task {
+            let result = await Task.detached(priority: .utility) { MountedLocation.read() }.value
+            if mountedQuery == id { mounted = result }
+        }
+    }
+
+    private func volumeDidUnmount(_ note: Notification) {
+        let url = note.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL
+        let mount = url?.path ?? note.userInfo?["NSDevicePath"] as? String
+        if let mount { mounted.removeAll { $0.id == mount } }
+        refreshMounted()
+        guard let mount else { return }
+        let roots = [current?.scope, pendingScope].compactMap { $0 }
+        guard roots.contains(where: { $0 == mount || $0.hasPrefix(mount + "/") }) else { return }
+        requestID = UUID()
+        pendingScope = nil
+        current = nil
+        trail = []
+        levels.removeAll()
+        selection = nil
+        rankedPreview = nil
+        plan = nil
+        enrollment = nil
+        disconnected = mount
+        store.cancelSpaceAnalysis()
     }
 
     private func chooseLocation() {

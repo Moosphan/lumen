@@ -1430,3 +1430,42 @@ class LocalInventoryTests(unittest.TestCase):
         self.call("settings", local_exclude=[str(new_file)])
         filtered = self.call("size_tree", path=str(file.parent))
         self.assertNotIn(str(new_file), {item["path"] for item in filtered["children"]})
+
+    def test_space_tree_keeps_rankings_and_cache_separate_when_switching_locations(self):
+        home_file = self.write("Projects/top.mov", b"h" * 12_000)
+        external = self.manual / "Exports"
+        external.mkdir()
+        external_file = external / "isolated.mov"
+        external_file.write_bytes(b"e" * 40_000)
+        os.link(external_file, external / "same-file.mov")
+        home = self.call("size_tree", path=str(self.home), scope=str(self.home))
+        other = self.call("size_tree", path=str(self.manual), scope=str(self.manual))
+        self.assertEqual(home["scope"], str(self.home))
+        self.assertEqual([row["path"] for row in home["largest_files"]], [str(home_file)])
+        self.assertEqual(other["scope"], str(self.manual))
+        self.assertEqual(len(other["largest_files"]), 1)
+        self.assertEqual(other["largest_files"][0]["bytes"], external_file.stat().st_blocks * 512)
+        self.assertGreater(other["volume"]["total_bytes"], 0)
+        with patch("engine.lumen.space_tree.build_index", side_effect=AssertionError("scope cache was lost")):
+            nested = self.call("size_tree", path=str(external), scope=str(self.manual))
+            returned = self.call("size_tree", path=str(self.home), scope=str(self.home))
+        self.assertEqual(nested["largest_files"], other["largest_files"])
+        self.assertEqual(nested["scope_bytes"], other["scope_bytes"])
+        self.assertEqual(returned["indexed_at"], home["indexed_at"])
+        with self.assertRaises(ValueError):
+            self.call("size_tree", path=str(self.home), scope=str(self.manual))
+
+    def test_space_tree_never_reuses_a_replaced_scope(self):
+        original = self.manual / "before.mov"
+        original.write_bytes(b"x" * 20_000)
+        first = self.call("size_tree", path=str(self.manual), scope=str(self.manual))
+        old_mount = self.base / "disconnected"
+        self.manual.rename(old_mount)
+        with self.assertRaises(ValueError):
+            self.call("size_tree", path=str(self.manual), scope=str(self.manual))
+        self.manual.mkdir()
+        replacement = self.manual / "replacement.mov"
+        replacement.write_bytes(b"r" * 35_000)
+        second = self.call("size_tree", path=str(self.manual), scope=str(self.manual))
+        self.assertEqual([row["path"] for row in first["largest_files"]], [str(original)])
+        self.assertEqual([row["path"] for row in second["largest_files"]], [str(replacement)])

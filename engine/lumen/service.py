@@ -789,7 +789,8 @@ def dispatch(state, request, local_home=None, include_system=False, *, cancel=No
     with (state / ".service.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if cmd == "size_tree" and request.get("refresh") is not True:
-            cached = space_tree.read_level(state, request.get("path") or local_home or Path.home())
+            cached = space_tree.read_level(state, request.get("path") or local_home or Path.home(),
+                                           scope=request.get("scope"))
             if cached is not None:
                 return cached
         config = load_config(state)
@@ -880,14 +881,14 @@ def dispatch(state, request, local_home=None, include_system=False, *, cancel=No
             cmd = "status"
         if cmd == "size_tree":
             labs = list(map(Path, config.get("labs", {})))
-            if labs:
-                target = Path(request.get("path") or labs[0])
-                if target.resolve(strict=True) != target or not any(inside(target, root) for root in labs):
-                    raise ValueError("演练只读取样本目录")
-            else:
-                target = Path(request.get("path") or config.get("_local_home") or Path.home())
-            space_tree.build_index(state, target, [state, *config["exclude"], *config.get("local_exclude", [])])
-            level = space_tree.read_level(state, target, validate=False)
+            target = Path(request.get("path") or (labs[0] if labs else config.get("_local_home") or Path.home()))
+            scope = Path(request.get("scope") or target)
+            if not inside(target, scope):
+                raise ValueError("所选目录不在当前盘点范围内")
+            if labs and not any(inside(scope, root) for root in labs):
+                raise ValueError("演练只读取样本目录")
+            space_tree.build_index(state, scope, [state, *config["exclude"], *config.get("local_exclude", [])])
+            level = space_tree.read_level(state, target, scope=scope, validate=False)
             if level is None:
                 raise ValueError("目录在盘点时发生变化，请重新盘点")
             return level
