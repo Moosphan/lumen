@@ -349,6 +349,7 @@ struct MediaReviewGroup: Identifiable {
     static let titles = ["video": "视频", "image": "图片", "audio": "音频"]
     static let icons = ["video": "film", "image": "photo", "audio": "waveform"]
     let id: String
+    let entries: [Entry]
     let paths: Set<String>
     let identities: Int
     let allocated: Int64
@@ -357,6 +358,7 @@ struct MediaReviewGroup: Identifiable {
 
     init(kind: String, entries: [Entry]) {
         id = kind
+        self.entries = entries
         paths = Set(entries.map(\.path))
         let groups = Dictionary(grouping: entries, by: FileIdentity.init)
         identities = groups.count

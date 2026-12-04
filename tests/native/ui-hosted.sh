@@ -46,6 +46,7 @@ import hashlib
 import plistlib
 import sqlite3
 import struct
+import zlib
 from contextlib import closing
 from pathlib import Path
 
@@ -80,6 +81,25 @@ project.mkdir(parents=True)
 old_render = project / "render.mov"
 old_render.write_bytes(b"render" * 600_000)
 os.utime(old_render, (946688400, 946688400))
+media = home / "Pictures/Comparison"
+media.mkdir(parents=True)
+
+def image_fixture(size):
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    def pixel(x, y):
+        if size // 8 <= x < size // 2 and size // 4 <= y < size * 3 // 4:
+            return b"\xc0\xa0\x22"
+        if x > size * 2 // 3 and y < size // 3:
+            return b"\x28\x53\xab"
+        return b"\x17\x26\x32"
+    raster = b"".join(b"\0" + b"".join(pixel(x, y) for x in range(size)) for y in range(size))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raster)) + chunk(b"IEND", b""))
+
+(media / "source.png").write_bytes(image_fixture(128))
+(media / "proxy.png").write_bytes(image_fixture(64))
+(project / "image-reference.html").write_text('<img src="../../../Pictures/Comparison/source.png">')
 gemini_project = home / "conductor/workspaces/lumen/Gemini Project"
 gemini_project.mkdir(parents=True)
 (gemini_project / "scene.txt").write_text("Keep this source.")

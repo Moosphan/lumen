@@ -81,6 +81,8 @@ struct SpaceBrowser: View {
     @State private var plan: BatchPreview?
     @State private var enrollment: String?
     @State private var rankedPreview: SpaceNode?
+    @State private var comparison: MediaReviewGroup?
+    @State private var showMedia = false
     @State private var mounted: [MountedLocation] = []
     @State private var mountedQuery = UUID()
     @State private var pendingScope: String?
@@ -192,6 +194,10 @@ struct SpaceBrowser: View {
                 MediaPreview(path: file.id)
             }.padding(16).frame(width: 640, height: 430)
         }
+        .sheet(item: $comparison) { group in
+            MediaComparisonView(group: group)
+        }
+        .onChange(of: store.data.string("scan_id")) { _ in comparison = nil }
         .confirmationDialog("加入清理审阅", isPresented: Binding(get: { enrollment != nil }, set: { if !$0 { enrollment = nil } }),
                             titleVisibility: .visible, presenting: enrollment) { path in
             Button("加入并扫描") { review(path, true) }
@@ -216,7 +222,15 @@ struct SpaceBrowser: View {
 
     private var mediaInventory: some View {
         Panel {
-            DisclosureGroup("已索引的媒体与引用") {
+            Button { showMedia.toggle() } label: {
+                HStack(spacing: 9) {
+                    Image(systemName: showMedia ? "chevron.down" : "chevron.right").font(.caption.weight(.semibold))
+                    Text("已索引的媒体与引用").font(.headline)
+                    Spacer()
+                }.contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityLabel("已索引的媒体与引用")
+                .accessibilityValue(showMedia ? "已展开" : "已收起")
+            if showMedia {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("按扫描范围统计。完全相同的副本来自深度扫描。")
                         .font(.caption).foregroundStyle(.secondary)
@@ -234,10 +248,13 @@ struct SpaceBrowser: View {
                             }
                             Spacer()
                             Text(bytes(group.allocated)).monospacedDigit()
+                            if group.identities > 1 && MediaComparison.Kind(rawValue: group.id) != nil {
+                                Button("比对相似\(title)") { comparison = group }.disabled(!store.busy.isEmpty)
+                            }
                             CleanupIcon(title: "审阅\(title)分组") { reviewMedia(group) }
                         }
                     }
-                }.padding(.top, 8)
+                }
             }
         }
     }

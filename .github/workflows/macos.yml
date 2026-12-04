@@ -44,6 +44,8 @@ jobs:
         run: ./scripts/test-isolated.sh
       - name: Exercise Swift to Python workflow in isolation
         run: ./tests/native/smoke.sh
+      - name: Compare generated image and video samples in isolation
+        run: bash tests/native/media-comparison.sh
       - name: Verify real npm cache restore offline
         run: /usr/bin/python3 -B tests/native/npm-cache.py
       - name: Verify isolated mounted-volume accounting

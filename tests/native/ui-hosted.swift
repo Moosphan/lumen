@@ -618,6 +618,18 @@ private func fallbackReport(_ pid: pid_t) {
             element("审阅render.mov", in: ax, button: true)
         }
         print("Space Browser: multi-row geometry, directory navigation, file selection and combined size/date filters verified with AX.")
+        try press("已索引的媒体与引用", in: ax)
+        try press("比对相似图片", in: ax)
+        try press("source.png", in: ax)
+        try press("查找近似", in: ax)
+        _ = try eventually("the image comparison finds the resized proxy") {
+            element("已比对 1 / 1 项 · 1 项近似", in: ax, button: false)
+        }
+        _ = try eventually("the explicit proxy path hint on the comparison card") {
+            element("路径线索 · 代理素材", in: ax, button: false)
+        }
+        try press("完成", in: ax)
+        print("Media comparison: native reference selection and side-by-side resized-image result verified with AX.")
         try press("扫描范围", in: ax)
         try press("允许本地 MCP", in: ax)
         _ = try eventually("MCP opt-in saved to the isolated workspace") {
