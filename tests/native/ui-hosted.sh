@@ -81,7 +81,7 @@ project.mkdir(parents=True)
 old_render = project / "render.mov"
 old_render.write_bytes(b"render" * 600_000)
 os.utime(old_render, (946688400, 946688400))
-media = home / "Pictures/Comparison"
+media = project / "Media Comparison"
 media.mkdir(parents=True)
 
 def image_fixture(size):
@@ -99,7 +99,7 @@ def image_fixture(size):
 
 (media / "source.png").write_bytes(image_fixture(128))
 (media / "proxy.png").write_bytes(image_fixture(64))
-(project / "image-reference.html").write_text('<img src="../../../Pictures/Comparison/source.png">')
+(project / "image-reference.html").write_text('<img src="Media%20Comparison/source.png">')
 gemini_project = home / "conductor/workspaces/lumen/Gemini Project"
 gemini_project.mkdir(parents=True)
 (gemini_project / "scene.txt").write_text("Keep this source.")
