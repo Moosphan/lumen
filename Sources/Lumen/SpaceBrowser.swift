@@ -523,6 +523,7 @@ private struct SpaceFileRanking: View {
     var body: some View {
         let files = page?.files ?? level.largestFiles
         let next = page == nil ? level.largestNextOffset : page?.next
+        let count = "已显示 \(files.count.formatted()) 项"
         Panel {
             Button { expanded.toggle() } label: {
                 HStack(spacing: 9) {
@@ -530,11 +531,11 @@ private struct SpaceFileRanking: View {
                     Text("大文件排行").font(.headline)
                     Spacer()
                     if !stale && !files.isEmpty {
-                        Text("已显示 \(files.count.formatted()) 项").font(.caption).foregroundStyle(.secondary)
+                        Text(count).font(.caption).foregroundStyle(.secondary)
                     }
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityLabel("大文件排行")
-                .accessibilityValue(expanded ? "已展开" : "已收起")
+                .accessibilityValue(expanded ? "已展开，\(stale ? "盘点已失效" : count)" : "已收起")
             if expanded {
                 if stale {
                     Text("此盘点快照已失效。重新盘点后可继续筛选。").foregroundStyle(.secondary)

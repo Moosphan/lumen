@@ -608,10 +608,11 @@ private func fallbackReport(_ pid: pid_t) {
             element("没有符合筛选条件的文件", in: ax, button: false)
         }
         try press("小于 100 MB", in: ax)
-        _ = try eventually("the old render returns after changing size") {
-            element("已显示 1 项", in: ax, button: false)
+        let rankHeader = try eventually("the old render returns after changing size") {
+            guard let header = element("大文件排行", in: ax, button: true),
+                  (attribute(header, kAXValueAttribute) as? String)?.contains("已显示 1 项") == true else { return nil as AXUIElement? }
+            return header
         }
-        let rankHeader = try eventually("the ranking header before scrolling") { element("大文件排行", in: ax, button: true) }
         guard scrollContainingPaneToBottom(of: rankHeader) else { throw Failure("Could not scroll the large-file ranking into view") }
         _ = try eventually("the result retains its review action after changing size") {
             element("审阅render.mov", in: ax, button: true)
