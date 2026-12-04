@@ -92,12 +92,24 @@ struct TrashView: View {
 struct BatchMetrics: View {
     let data: Object
     var body: some View {
+        let volumes = data.rows("measured_volumes")
         VStack(alignment: .leading, spacing: 4) {
             if let processed = data["logical_processed_bytes"] as? NSNumber {
                 Text("已处理逻辑大小 " + bytes(processed.int64Value))
             }
-            if let delta = data["measured_free_delta"] as? NSNumber {
-                Text("卷可用空间净变化 " + bytes(delta.int64Value))
+            if data.rows("items").contains(where: { ["quarantined", "trashed"].contains($0.string("status")) }),
+               ["quarantine", "trash", "uninstall"].contains(data.string("action")) {
+                Text("本步释放 0 B · 文件仍可恢复")
+            }
+            if volumes.count > 1 || (volumes.count == 1 && data["measured_free_delta"] as? NSNumber == nil) {
+                DisclosureGroup("逐卷可用空间实测") {
+                    ForEach(volumes.indices, id: \.self) { index in
+                        let volume = volumes[index]
+                        Text("卷 \(volume.number("device")) · \(bytes(volume.number("free_before"))) → \(bytes(volume.number("free_after")))")
+                    }
+                }
+            } else if let delta = data["measured_free_delta"] as? NSNumber {
+                Text("实测卷可用空间净变化 " + bytes(delta.int64Value))
             }
         }.font(.callout).foregroundStyle(.secondary)
     }

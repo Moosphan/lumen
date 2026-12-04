@@ -10,6 +10,7 @@ from pathlib import Path
 from . import local
 from .actions import _directory
 from .scan import _kind
+from .space_tree import LargestFiles
 
 
 DATA_VOLUME = Path("/System/Volumes/Data")
@@ -349,6 +350,7 @@ def scan_disk(home, system, report, excluded):
     totals = defaultdict(int)
     breakdown = UsageBreakdown(home)
     supplement = UsageBreakdown(home)
+    largest = LargestFiles()
     links = set()
     skipped = defaultdict(int)
     examples = defaultdict(list)
@@ -376,6 +378,7 @@ def scan_disk(home, system, report, excluded):
                 group = classify(path, kind)
                 size = info.st_blocks * 512
                 totals[group] += size
+                largest.add(path, size)
                 already_indexed = key in indexed or (
                     group == "apps" and any(parent in indexed_apps for parent in path.parents))
                 breakdown.add_file(group, path, kind, size, None if already_indexed else supplement)
@@ -386,6 +389,7 @@ def scan_disk(home, system, report, excluded):
         totals["macos"] = _system_used()
     result = _result(totals, total, free, coverage="disk", gaps=sum(skipped.values()))
     result["category_details"] = breakdown.categories()
+    result["largest_files"] = largest.rows()
     found = sorted(supplement.categories().values(), key=lambda row: (-row["bytes"], row["id"]))
     locations = defaultdict(lambda: [0, 0])
     for category in found:

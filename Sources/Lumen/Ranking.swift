@@ -382,6 +382,7 @@ struct InventoryPresentation {
     let workspaceStats: WorkspaceStats
     let safeCount: Int
     let reviewCount: Int
+    let cleanupPlan: CleanupPlan
     let kinds: [String]
     let appFiles: [String: [Entry]]
     let mediaGroups: [MediaReviewGroup]
@@ -389,6 +390,7 @@ struct InventoryPresentation {
     init(_ dashboard: Object = [:]) {
         let entries = dashboard.rows("files").map(Entry.init)
         files = entries
+        cleanupPlan = CleanupPlan(entries: entries)
         appFiles = Dictionary(grouping: entries.filter { !$0.raw.string("app_path").isEmpty }) { $0.raw.string("app_path") }
         apps = rankedApps(dashboard.rows("apps"), files: entries, scanID: dashboard.string("scan_id"), bySafe: false)
         let reported = dashboard.rows("agent_inventory")

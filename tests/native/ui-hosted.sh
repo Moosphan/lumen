@@ -384,7 +384,7 @@ snapshot.symlink_to(os.path.relpath(blob, snapshot.parent))
 for folder, name, size in [
     (".cache", "tool-cache.bin", 2_000_000),
     ("Desktop", "capture.png", 900_000),
-    ("Downloads", "recording.mov", 1_360_000),
+    ("Downloads", "recording.mov", 8_360_000),
     ("Documents/Breakdown", "guide.pdf", 600_000),
     ("Pictures", "photo-library.bin", 1_100_000),
     ("Movies", "studio-preview.mov", 1_850_000),

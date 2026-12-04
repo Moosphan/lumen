@@ -128,7 +128,29 @@ import Foundation
         precondition(old.workspaceAgents.first { $0.id == "Cursor" }?.stats.bytes == 72)
     }
 
+    static func checkCleanupPlan() {
+        func entry(_ path: String, inode: Int, decision: String = "review", allocated: Int = 20,
+                   links: Int = 1, data: Object = [:]) -> Entry {
+            var raw: Object = ["path": path, "dev": 1, "ino": inode, "size": 1000,
+                               "allocated_bytes": allocated, "decision": decision, "nlink": links]
+            raw.merge(data) { _, override in override }
+            return Entry(raw: raw)
+        }
+        let cache = entry("/cache/log", inode: 1, decision: "safe", data: ["kind": "log"])
+        let artifact = entry("/project/render.mp4", inode: 2, allocated: 80, data: ["projects": ["/project"]])
+        let protected = entry("/project/source.mov", inode: 3, decision: "keep", allocated: 500)
+        let shared = entry("/duplicates/a", inode: 4, links: 2, data: ["duplicate_group": "fixture", "kind": "video"])
+        let alias = entry("/duplicates/b", inode: 4, links: 2, data: ["duplicate_group": "fixture", "kind": "video"])
+        let plan = CleanupPlan(entries: [cache, artifact, protected, shared, alias])
+        precondition(plan.groups.map(\.paths) == [[artifact.path], [cache.path], [shared.path, alias.path]])
+        precondition(plan.groups.map(\.footprint.allocated) == [80, 20, 20])
+        precondition(plan.footprint.logical == 4_000 && plan.footprint.allocated == 120)
+        precondition(plan.footprint.estimatedReclaimable == 100)
+        precondition(plan.groups[1].id.decision == "safe")
+    }
+
     @MainActor static func main() async throws {
+        checkCleanupPlan()
         checkWorkspaceRanking()
         checkWorkspaceInventory()
         guard let temporaryPath = ProcessInfo.processInfo.environment["TMPDIR"],

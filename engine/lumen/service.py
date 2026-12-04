@@ -13,7 +13,7 @@ from pathlib import Path
 
 from . import actions, agent_events, app_cleanup, developer_caches, docker_cache, integrations, local, macmanage
 from . import chromium_cache, kiro_cli, mcp_review, model_inventory, model_recovery, model_runtime, space_tree, task_closeout, trae_cli
-from . import disk_usage
+from . import disk_usage, growth
 from .fixture import create_fixture
 from .scan import SYSTEM_ROOTS, _under, scan
 
@@ -414,16 +414,9 @@ def operation_roots(config, report):
 
 def refresh(config, state, quick=False):
     report = inventory(config, state, incremental=True, quick=quick)
-    usage = {}
-    identities = {}
-    for item in report["files"]:
-        identity = (item["dev"], item["ino"])
-        memberships, _ = identities.setdefault(identity, (set(), item.get("allocated_bytes", item["size"])))
-        memberships.update(item.get("projects", []))
-    for memberships, size in identities.values():
-        if memberships:
-            key = next(iter(memberships)) if len(memberships) == 1 else "共享工作区"
-            usage[key] = usage.get(key, 0) + size
+    totals = growth.totals(report["files"])
+    usage = totals["projects"]
+    report["usage_growth"] = growth.record(config, report, totals, quick=quick)
     baseline = config.get("usage", {})
     report["growth"] = {p: value - baseline[p] for p, value in usage.items() if p in baseline}
     report["scan_id"] = uuid.uuid4().hex
@@ -620,8 +613,12 @@ def volume_free(roots):
 def measure_batch(config, result, before, after):
     processed = [i for i in result["items"] if i["status"] in
                  ("cleaned", "quarantined", "trashed", "restored", "purged")]
-    delta = sum(after[k] - v for k, v in before.items()) if processed and before and before.keys() == after.keys() else None
-    metrics = {"logical_processed_bytes":sum(i.get("size", 0) for i in processed), "measured_free_delta":delta}
+    samples = [dict(device=device, free_before=before[device], free_after=after[device],
+                    delta=after[device] - before[device])
+               for device in sorted(before.keys() & after.keys())] if processed else []
+    delta = sum(item["delta"] for item in samples) if samples and before.keys() == after.keys() else None
+    metrics = {"logical_processed_bytes":sum(i.get("size", 0) for i in processed),
+               "measured_free_delta":delta, "measured_volumes":samples}
     result.update(metrics)
     if result.get("batch_id"):
         config.setdefault("measurements", {})[result["batch_id"]] = metrics
@@ -647,6 +644,7 @@ def observe_agent(config, state, request):
     observations = config.setdefault("agent_observations", [])
     duplicate = any(item["event_id"] == event["event_id"] for item in observations)
     if not duplicate:
+        event["received_at_ns"] = time.time_ns()
         observations.insert(0, event)
         del observations[100:]
         save_config(state, config)
@@ -807,6 +805,13 @@ def dispatch(state, request, local_home=None, include_system=False, *, cancel=No
                                         [state, *config["exclude"], *config.get("local_exclude", [])])
         if cmd == "agent_event":
             return observe_agent(config, state, request)
+        if cmd == "session_cleanup_draft":
+            require_preview(config, request)
+            event = next((item for item in config.get("agent_observations", ())
+                          if item["event_id"] == request.get("event_id")), None)
+            if not event or not _under(Path(event["root"]), set(map(Path, active_roots(config)))):
+                raise ValueError("会话观察已移除或工程未授权")
+            return task_closeout.observation_draft(event, config["report"])
         if cmd == "model_runtime":
             models = config["report"].get("model_inventory", {}).get("models", [])
             return model_runtime.check(models, request.get("tool"))

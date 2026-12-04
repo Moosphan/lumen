@@ -10,6 +10,7 @@ from xml.parsers.expat import ExpatError
 
 from . import agent_adapters, agent_ide, integrations, model_inventory, openhands
 from .actions import _directory
+from .space_tree import LargestFiles
 
 
 SESSION_STORES = {
@@ -462,8 +463,12 @@ def categorized_files(files):
 def summarize(report):
     """One category per indexed inode, with application bodies already aggregated."""
     totals = defaultdict(int)
+    largest = LargestFiles()
     for category, row in categorized_files(report['files']):
         totals[category] += row['allocated_bytes']
+        if row['kind'] != 'symlink':
+            largest.add(row['path'], row['allocated_bytes'])
     totals['apps'] += sum(a.get('inventory_bytes', 0) for a in report['apps'])
     report['categories'] = [dict(id=key, bytes=totals[key]) for key in CATEGORY_ORDER if totals[key]]
     report['indexed_bytes'] = sum(totals.values())
+    report['largest_files'] = largest.rows()

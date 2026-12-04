@@ -5,6 +5,7 @@ struct AppRanking: View {
     @ObservedObject var store: Store
     let drill: (String, String) -> Void
     let cleanup: (String) -> Void
+    let reviewResiduals: (String, Set<String>) -> Void
     @State private var bySafe = false
     @State private var query = ""
     @State private var systemOnly = false
@@ -26,6 +27,7 @@ struct AppRanking: View {
                 Toggle("仅系统应用", isOn: $systemOnly).toggleStyle(.checkbox)
                 TextField("搜索应用或标识符", text: $query).textFieldStyle(.roundedBorder).frame(maxWidth: 220)
             }
+            residuals
             VStack(spacing: 0) {
                 HStack {
                     Text("应用名称")
@@ -82,6 +84,48 @@ struct AppRanking: View {
             }
         }
     }
+
+    @ViewBuilder
+    private var residuals: some View {
+        let paths = store.data.rows("residuals")
+        if !paths.isEmpty && !systemOnly {
+            let reviewable = Set(store.inventory.cleanupPlan.groups
+                .filter { $0.id.family == .leftovers && $0.id.decision == "review" }
+                .flatMap(\.paths))
+            let groups = Dictionary(grouping: paths.filter { entry in
+                let bundle = entry.string("bundle_id")
+                return reviewable.contains(entry.string("path")) && (query.isEmpty ||
+                    bundle.localizedCaseInsensitiveContains(query) ||
+                    entry.string("app_path").localizedCaseInsensitiveContains(query))
+            }, by: { $0.string("bundle_id") })
+            if !groups.isEmpty {
+                Panel {
+                    DisclosureGroup("已卸载应用残留（\(groups.count)）") {
+                        ForEach(groups.keys.sorted(), id: \.self) { identifier in
+                            let entries = groups[identifier] ?? []
+                            if let first = entries.first {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(URL(fileURLWithPath: first.string("app_path")).deletingPathExtension().lastPathComponent)
+                                            .font(.callout.weight(.semibold))
+                                        Text(identifier).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Text("\(entries.count.formatted()) 项待确认")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                    Button("审阅残留") {
+                                        reviewResiduals(identifier, Set(entries.map { $0.string("path") }))
+                                    }.disabled(!store.busy.isEmpty)
+                                }.padding(.top, 7)
+                            }
+                        }
+                    }
+                    Text("按已验证的卸载记录匹配应用专属缓存和日志。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
 }
 
 enum WorkspaceForm: String, Identifiable { case project, task; var id: Self { self } }
@@ -107,6 +151,8 @@ struct WorkspaceView: View {
     @State private var editingTask: Object = [:]
     @State private var selectedCloseout: Object = [:]
     @State private var showingCloseout = false
+    @State private var growthDimension = "projects"
+    @State private var emptyDraftEvent: String?
 
     private var growth: [String: NSNumber] { store.data["growth"] as? [String: NSNumber] ?? [:] }
     private var search: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -127,6 +173,7 @@ struct WorkspaceView: View {
                     .help("含跨工程共享的文件及硬链接")
             }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
                 .background(surface, in: RoundedRectangle(cornerRadius: 13))
+            growthPanel
             HStack {
                 Picker("工作区视角", selection: $mode) {
                     ForEach(WorkspaceMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
@@ -193,6 +240,56 @@ struct WorkspaceView: View {
         }
     }
 
+    @ViewBuilder
+    private var growthPanel: some View {
+        if let data = store.data["usage_growth"] as? Object,
+           !data.rows("projects").isEmpty || !data.rows("agents").isEmpty {
+            Panel {
+                DisclosureGroup {
+                    VStack(alignment: .leading, spacing: 7) {
+                        Picker("增长维度", selection: $growthDimension) {
+                            Text("工程").tag("projects")
+                            Text("Agent").tag("agents")
+                            Text("数据类型").tag("kinds")
+                        }.pickerStyle(.segmented).labelsHidden().frame(width: 214)
+                        let rows = data.rows(growthDimension)
+                        if rows.isEmpty { Text("此维度暂无记录。").font(.caption).foregroundStyle(.secondary) }
+                        ForEach(Array(rows.prefix(10).enumerated()), id: \.offset) { _, row in
+                            let id = row.string("id")
+                            HStack(spacing: 14) {
+                                Text(growthDimension == "kinds" ? WorkspaceCategory.title(id) :
+                                        (id.hasPrefix("/") ? displayPath(id) : id))
+                                    .lineLimit(1).truncationMode(.middle).help(id)
+                                Spacer(minLength: 5)
+                                Text(bytes(row.number("bytes"))).monospacedDigit().foregroundStyle(.secondary)
+                                if let delta = row["delta"] as? NSNumber {
+                                    let change = delta.int64Value
+                                    Text((change > 0 ? "+" : "") + bytes(change))
+                                        .monospacedDigit().frame(minWidth: 72, alignment: .trailing)
+                                        .foregroundStyle(change > 0 ? lilac : Color.secondary)
+                                }
+                            }.font(.callout)
+                        }
+                        if rows.count > 10 {
+                            Text("显示变化最大的 10 组").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }.padding(.top, 6)
+                } label: {
+                    Label("空间增长", systemImage: "chart.line.uptrend.xyaxis").font(.headline)
+                }
+                if data.number("since") > 0 {
+                    let from = Date(timeIntervalSince1970: Double(data.number("since")))
+                    let to = Date(timeIntervalSince1970: Double(data.number("at")))
+                    Text("比较 \(from.formatted(date: .abbreviated, time: .omitted)) 至 \(to.formatted(date: .abbreviated, time: .omitted)) · 共享占用计入共享项")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Text(data.string("status") == "scope_changed" ? "扫描范围有变化，已建立新的基线。" : "已记录本次占用，之后的扫描将加入增长比较。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
     private var agentObservations: some View {
         let titles = ["turn_finished": "回复结束", "session_ended": "会话结束", "interrupted": "运行中断"]
         let observations = store.data.rows("agent_observations")
@@ -209,6 +306,8 @@ struct WorkspaceView: View {
             } else {
                 DisclosureGroup("最近观察（\(observations.count)）") {
                     LazyVStack(alignment: .leading, spacing: 10) {
+                        Text("清理草案仅列出观察前 24 小时内、已有扫描记录的构建产物和缓存，须逐项审阅。")
+                            .font(.caption).foregroundStyle(.secondary)
                         ForEach(Array(observations.enumerated()), id: \.offset) { _, observation in
                             let name = observation.string("agent")
                             let session = observation.string("session_id")
@@ -220,6 +319,11 @@ struct WorkspaceView: View {
                                     pathLabel(observation.string("root"))
                                 }
                                 Spacer()
+                                if emptyDraftEvent == observation.string("event_id") {
+                                    Text("暂未找到候选").font(.caption).foregroundStyle(.secondary)
+                                }
+                                Button("查看清理草案") { openDraft(observation) }
+                                    .disabled(!store.busy.isEmpty || store.data.string("scan_id").isEmpty)
                                 if tasks.contains(id) {
                                     Text("已登记").font(.caption).foregroundStyle(.secondary)
                                 } else {
@@ -234,6 +338,19 @@ struct WorkspaceView: View {
                     }.padding(.top, 8)
                 }
             }
+        }
+    }
+
+    private func openDraft(_ observation: Object) {
+        let id = observation.string("event_id")
+        emptyDraftEvent = nil
+        store.call("session_cleanup_draft", ["event_id": id, "scan_id": store.data.string("scan_id")]) { result in
+            let paths = result.paths("paths")
+            guard !paths.isEmpty else { emptyDraftEvent = id; return }
+            let key = ProjectBucket.Key(projects: [observation.string("root")], agents: [observation.string("agent")])
+            let count = result.number("count")
+            let suffix = count > Int64(paths.count) ? " · 首批 \(paths.count) 项" : ""
+            drill(ProjectBucket(id: key, paths: Set(paths), detailTitle: "会话清理草案" + suffix))
         }
     }
 

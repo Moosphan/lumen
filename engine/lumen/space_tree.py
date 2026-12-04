@@ -5,12 +5,33 @@ import sqlite3
 import stat
 from collections import defaultdict
 from contextlib import closing
+from heapq import heappush, heapreplace
 from pathlib import Path
 
 from .actions import _directory
 
 INDEX_NAME = "space-index.sqlite3"
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+class LargestFiles:
+    """Keep a bounded file ranking while inventory walks already-authorized locations."""
+    limit = 50
+
+    def __init__(self):
+        self.entries = []
+
+    def add(self, path, size):
+        if size <= 0 or (len(self.entries) == self.limit and size < self.entries[0][0]):
+            return
+        item = size, str(path)
+        if len(self.entries) < self.limit:
+            heappush(self.entries, item)
+        elif item > self.entries[0]:
+            heapreplace(self.entries, item)
+
+    def rows(self):
+        return [{"bytes": size, "path": path} for size, path in sorted(self.entries, reverse=True)]
 
 
 def _hidden():

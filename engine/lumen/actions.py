@@ -306,6 +306,8 @@ def _result(db, batch):
         record = json.loads(it['rec'])
         items.append(dict(path=it['path'], status=it['status'], reason=it['reason'],
                           size=record.get('size', 0)))
+        if all(key in record for key in ('dev', 'ino', 'nlink', 'allocated_bytes')):
+            items[-1].update({key: record[key] for key in ('dev', 'ino', 'nlink', 'allocated_bytes')})
         if linked and 'dev' in record and 'ino' in record:
             items[-1]['identity'] = [record['dev'], record['ino']]
         if it['status'] == 'restored':
@@ -359,7 +361,8 @@ def execute(state_dir, roots, records, action, trash_override=None, *, closeout_
     with _journal(state_dir) as (db, state):
         batch = uuid.uuid4().hex
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        staged = [(uuid.uuid4().hex, {k: r[k] for k in ('path','dev','ino','size','mtime_ns','ctime_ns','decision') if k in r})
+        staged = [(uuid.uuid4().hex, {k: r[k] for k in (
+            'path', 'dev', 'ino', 'size', 'mtime_ns', 'ctime_ns', 'decision', 'nlink', 'allocated_bytes') if k in r})
                   for r in records]
         db.execute('BEGIN')
         db.execute('INSERT INTO batch VALUES (?,?,?)', (batch, action, now))

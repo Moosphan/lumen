@@ -25,10 +25,19 @@ struct PreviewSheet: View {
         }
     }
     var body: some View {
+        let footprint = CleanupFootprint(preview.files)
         VStack(alignment: .leading, spacing: 14) {
             Text("操作预演 · " + (actions[preview.action] ?? preview.action)).font(.title2.bold())
             Text(explanation)
-            Text("\(preview.files.count) 个文件 · 逻辑大小 \(bytes(preview.files.reduce(0) { $0 + $1.size }))").foregroundStyle(lilac)
+            Text("\(preview.files.count.formatted()) 个文件 · 逻辑大小 \(bytes(footprint.logical))").foregroundStyle(lilac)
+            if footprint.hasReclaimEstimate {
+                Text("磁盘分配量 \(bytes(footprint.allocated))").font(.callout).foregroundStyle(.secondary)
+                if ["clean", "quarantine", "trash", "purge"].contains(preview.action) {
+                    let label = preview.action == "quarantine" || preview.action == "trash" ? "清空后预计可释放" : "预计可释放"
+                    Text("\(label) \(bytes(footprint.estimatedReclaimable)) · 共享数据与快照可能减少实际释放量")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
             Divider()
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {

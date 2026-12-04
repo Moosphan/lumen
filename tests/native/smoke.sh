@@ -8,7 +8,7 @@ mkdir -p "$lab/tmp"
 export TMPDIR="$lab/tmp" LUMEN_STATE_DIR="$lab/state"
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 /usr/bin/xcrun swiftc -module-cache-path "$lab/modules" \
-  Sources/Lumen/Store.swift Sources/Lumen/Ranking.swift tests/native/StoreSmoke.swift -o "$lab/smoke"
+  Sources/Lumen/Store.swift Sources/Lumen/Ranking.swift Sources/Lumen/CleanupPlan.swift tests/native/StoreSmoke.swift -o "$lab/smoke"
 cat > "$lab/profile.sb" <<'PROFILE'
 (version 1)
 (allow default)

@@ -155,7 +155,11 @@ struct Workbench: View {
                                             AppCleanupDetail(store: store, app: app) { selectedApplication = nil }.id(path)
                                         } else {
                                             AppRanking(store: store, drill: { review(owner: $0, verdict: $1) },
-                                                       cleanup: { selectedApplication = $0 })
+                                                       cleanup: { selectedApplication = $0 },
+                                                       reviewResiduals: { identifier, paths in
+                                                           review(project: identifier + " 残留", verdict: "review")
+                                                           bucketPaths = paths
+                                                       })
                                         }
                                     case .agents: WorkspaceView(store: store, drill: { bucket in
                                         review(project: bucket.title)
@@ -255,6 +259,10 @@ struct Workbench: View {
 
     var home: some View {
         SpaceOverview(store: store, review: { review(verdict: $0) },
+                      reviewGroup: { group in
+                          review(project: group.title, verdict: group.id.decision)
+                          bucketPaths = Set(group.paths)
+                      },
                       applications: { page = .apps }, workspaces: { page = .agents },
                       openCategory: { category in
                           selectedCategory = category

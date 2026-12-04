@@ -83,6 +83,13 @@ class LocalInventoryTests(unittest.TestCase):
             if category["id"] != "unclassified":
                 self.assertEqual(indexed[category["id"]]["bytes"], category["bytes"])
         result = self.call("scan_disk_usage")
+        largest = result["largest_files"]
+        ranked = {entry["path"] for entry in largest}
+        self.assertEqual(len(ranked & {str(document), str(self.home / "Documents/report-copy.pdf")}), 1)
+        self.assertIn(str(archive), ranked)
+        self.assertTrue(ranked.isdisjoint({str(document.parent / "Excluded/not-included.pdf")}))
+        self.assertEqual([entry["bytes"] for entry in largest],
+                         sorted((entry["bytes"] for entry in largest), reverse=True))
         self.assertEqual(before, (self.state / "workspace.json").read_bytes())
         self.assertEqual(self.call("status")["scan_id"], report["scan_id"])
         categories = {row["id"]: row["bytes"] for row in result["categories"]}

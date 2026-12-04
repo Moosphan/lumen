@@ -1,8 +1,31 @@
 """Describe closed task registrations using current inventory and linked actions."""
 from collections import defaultdict
+from heapq import nlargest
 from pathlib import Path
 
 from .scan import _kind
+
+
+def observation_draft(event, report, limit=200):
+    """Find review candidates near an observation without attributing ownership."""
+    root = Path(event["root"])
+    project = next((str(path) for path in (root, *root.parents) if str(path) in report.get("projects", {})), None)
+    observed = event.get("received_at_ns")
+    if not project or not observed:
+        return {"paths": [], "count": 0}
+    earliest = observed - 86_400 * 10**9
+    candidates = []
+    for row in report.get("files", ()):
+        if (row["decision"] != "review" or row["kind"] not in ("build", "cache")
+                or row.get("nlink") != 1 or row.get("refs") or row.get("shared_owners")
+                or row.get("shared_container") or row.get("task_ids") or row.get("duplicate_group")
+                or row.get("projects") != [project] or event["agent"] not in row.get("agents", ())
+                or not earliest <= row["mtime_ns"] <= observed):
+            continue
+        if root in Path(row["path"]).parents:
+            candidates.append(row)
+    ranked = nlargest(limit, candidates, key=lambda item: (item.get("allocated_bytes", item["size"]), item["path"]))
+    return {"paths": [row["path"] for row in ranked], "count": len(candidates)}
 
 
 def _category(roles, kind, cleanup_kind):

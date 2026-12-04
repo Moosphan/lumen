@@ -290,10 +290,34 @@ class Workflow(unittest.TestCase):
             result = self.cmd('task',root=str(self.root),id='metrics',agent='Codex',closed=True)
         quarantined, cleaned = result['last_actions']
         self.assertEqual((quarantined['action'],quarantined['measured_free_delta']),('quarantine',-200))
+        self.assertEqual(quarantined['measured_volumes'], [
+            dict(device=9, free_before=10000, free_after=9800, delta=-200)])
         self.assertEqual((cleaned['action'],cleaned['measured_free_delta']),('clean',None))
         history = {batch['id']:batch for batch in self.cmd('status')['history']}
         self.assertEqual(history[quarantined['id']]['measured_free_delta'],-200)
         self.assertIsNone(history[cleaned['id']]['measured_free_delta'])
+
+    def test_workspace_growth_survives_restart_and_invalidates_on_scope_change(self):
+        project = self.root / 'Projects/Trailer'
+        path = project / 'new-render.mov'
+        self.scan()
+        day = 20_000 * 86400
+        with patch('engine.lumen.growth.time.time', return_value=day):
+            report = self.cmd('settings', projects={str(project): ['Codex']})
+        self.assertFalse(report['usage_growth']['since'])
+        path.write_bytes(os.urandom(50_000))
+        with patch('engine.lumen.growth.time.time', return_value=day + 86400):
+            report = self.scan()
+        growth = report['usage_growth']
+        self.assertEqual(growth['since'], day)
+        for dimension, key in (('projects', str(project)), ('agents', '共享 Agent'), ('kinds', 'video')):
+            metric = next(row for row in growth[dimension] if row['id'] == key)
+            self.assertGreaterEqual(metric['delta'], path.stat().st_blocks * 512)
+        self.assertEqual(self.cmd('status')['usage_growth'], growth)
+        with patch('engine.lumen.growth.time.time', return_value=day + 86400):
+            report = self.cmd('settings', exclude=[str(path)])
+        self.assertEqual(report['usage_growth']['status'], 'scope_changed')
+        self.assertFalse(report['usage_growth']['since'])
 
     def test_automatic_quarantine_rechecks_ctime_after_busy_probe(self):
         from unittest.mock import patch
@@ -362,3 +386,27 @@ class Workflow(unittest.TestCase):
         row = next(r for r in report['files'] if r['path']==file)
         self.assertIn(project,row['projects'])
         self.assertIn('Codex',row['agents'])
+
+    def test_session_cleanup_draft_uses_snapshot_and_keeps_source_files(self):
+        project = self.root / 'Projects/Trailer'
+        generated = project / 'build/output.bin'
+        generated.parent.mkdir()
+        generated.write_text('synthetic build artifact')
+        source = project / 'source.py'
+        source.write_text('print("preserve")')
+        referenced = project / 'build/retained.bin'
+        referenced.write_text('still in use')
+        (project / 'preview.html').write_text('<a href="build/retained.bin">link</a>')
+        report = self.scan()
+        event = self.cmd('agent_event', agent='Codex', event={
+            'hook_event_name': 'Stop', 'cwd': str(project), 'session_id': 'draft-fixture', 'turn_id': 'one',
+        })['event']
+        before = (self.state / 'workspace.json').read_bytes()
+        draft = self.cmd('session_cleanup_draft', event_id=event['event_id'], scan_id=report['scan_id'])
+        self.assertIn(str(generated), draft['paths'])
+        self.assertNotIn(str(source), draft['paths'])
+        self.assertNotIn(str(referenced), draft['paths'])
+        self.assertTrue(generated.exists() and referenced.exists())
+        self.assertEqual((self.state / 'workspace.json').read_bytes(), before)
+        with self.assertRaises(ValueError):
+            self.cmd('session_cleanup_draft', event_id=event['event_id'], scan_id='obsolete')

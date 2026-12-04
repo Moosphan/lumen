@@ -40,6 +40,7 @@ struct InventoryCategory: Identifiable {
 struct SpaceOverview: View {
     @ObservedObject var store: Store
     let review: (String) -> Void
+    let reviewGroup: (CleanupPlan.Group) -> Void
     let applications: () -> Void
     let workspaces: () -> Void
     let openCategory: (InventoryCategory) -> Void
@@ -53,8 +54,6 @@ struct SpaceOverview: View {
             .map { InventoryCategory(id: $0.string("id"), amount: $0.number("bytes")) }
         let chartTotal = categories.reduce(Int64(0)) { $0 + $1.amount }
         let total = disk?.number("used_bytes") ?? chartTotal
-        let safe = store.inventory.safeCount
-        let pending = store.inventory.reviewCount
         let current = categories.first { $0.id == highlighted }
         VStack(alignment: .leading, spacing: 20) {
             Panel {
@@ -126,22 +125,7 @@ struct SpaceOverview: View {
                     coverageNote(disk)
                 }
             }
-            Panel {
-                HStack(alignment: .center) {
-                    VStack(alignment: .leading, spacing: 7) {
-                        Label("清理建议", systemImage: "sparkles").font(.headline)
-                        Text(store.data.string("scan_id").isEmpty ? "完成扫描后会列出可审阅的项目。" :
-                             "\(safe.formatted()) 项低影响 · \(pending.formatted()) 项待确认")
-                            .foregroundStyle(.secondary).font(.callout)
-                    }
-                    Spacer()
-                    if safe > 0 {
-                        Button("低影响清理") { review("safe") }.buttonStyle(.bordered)
-                    }
-                    Button("审阅清理项目") { review(safe == 0 ? "review" : "") }
-                        .buttonStyle(.borderedProminent).disabled(safe == 0 && pending == 0)
-                }
-            }
+            CleanupPlanPanel(store: store, review: review, reviewGroup: reviewGroup)
             HStack(spacing: 12) {
                 Button(action: applications) {
                     overviewLink("应用排行", icon: "macwindow", count: "\(store.data.rows("apps").count.formatted()) 个应用")
@@ -200,6 +184,74 @@ struct SpaceOverview: View {
             Text(count).font(.caption).foregroundStyle(.secondary)
             Image(systemName: "arrow.right").font(.caption).foregroundStyle(.secondary)
         }.padding(14).background(surface, in: RoundedRectangle(cornerRadius: 10))
+    }
+}
+
+private struct CleanupPlanPanel: View {
+    @ObservedObject var store: Store
+    let review: (String) -> Void
+    let reviewGroup: (CleanupPlan.Group) -> Void
+    @State private var showingAll = false
+
+    var body: some View {
+        let plan = store.inventory.cleanupPlan
+        Panel {
+            HStack(alignment: .center) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("清理计划", systemImage: "sparkles").font(.headline)
+                    if plan.groups.isEmpty {
+                        Text(store.data.string("scan_id").isEmpty ? "完成扫描后将生成清理计划。" : "本次扫描没有可审阅的清理项。")
+                            .font(.callout).foregroundStyle(.secondary)
+                    } else {
+                        Text("\(bytes(plan.footprint.allocated)) 候选占用 · \(store.inventory.safeCount.formatted()) 项低影响 · \(store.inventory.reviewCount.formatted()) 项待确认")
+                            .font(.callout).monospacedDigit().foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                if store.inventory.safeCount > 0 {
+                    Button("低影响清理") { review("safe") }.buttonStyle(.bordered)
+                }
+                Button("审阅清理项目") { review(store.inventory.safeCount == 0 ? "review" : "") }
+                    .buttonStyle(.borderedProminent).disabled(plan.groups.isEmpty)
+            }
+            if !plan.groups.isEmpty {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(showingAll ? plan.groups[...] : plan.groups.prefix(4)) { group in
+                        Divider()
+                        groupRow(group)
+                    }
+                }
+                if plan.groups.count > 4 {
+                    Button(showingAll ? "收起分组" : "查看全部 \(plan.groups.count.formatted()) 组") { showingAll.toggle() }
+                        .buttonStyle(.link)
+                }
+            }
+        }
+    }
+
+    private func groupRow(_ group: CleanupPlan.Group) -> some View {
+        let verdict = group.id.decision == "safe" ? "低影响" : "待确认"
+        return Button { reviewGroup(group) } label: {
+            HStack(spacing: 12) {
+                Image(systemName: group.id.decision == "safe" ? "checkmark.circle" : "folder")
+                    .foregroundStyle(lilac).frame(width: 20)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(group.title).font(.callout.weight(.semibold)).lineLimit(1)
+                    Text(group.reasons.joined(separator: " · "))
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                Text(verdict).font(.caption).foregroundStyle(.secondary)
+                VStack(alignment: .trailing, spacing: 3) {
+                    Text(bytes(group.footprint.allocated)).font(.callout.weight(.medium))
+                    Text("\(group.paths.count.formatted()) 项").font(.caption).foregroundStyle(.secondary)
+                }.monospacedDigit().fixedSize()
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(lilac)
+            }.padding(.vertical, 9).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("审阅\(group.title)，\(verdict)")
+        .accessibilityValue(bytes(group.footprint.allocated))
     }
 }
 

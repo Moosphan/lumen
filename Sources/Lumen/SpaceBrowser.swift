@@ -42,6 +42,7 @@ struct SpaceBrowser: View {
     @State private var filter = "全部"
     @State private var plan: BatchPreview?
     @State private var enrollment: String?
+    @State private var rankedPreview: SpaceNode?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -83,6 +84,7 @@ struct SpaceBrowser: View {
                     ProgressView("正在打开目录…").controlSize(.small).foregroundStyle(.secondary)
                 }
                 browser(current)
+                largestFiles
                 mediaInventory
             } else if store.busy == "size_tree" {
                 Panel {
@@ -106,12 +108,58 @@ struct SpaceBrowser: View {
                 store.call("run", ["paths": batch.files.map(\.path), "action": batch.action, "scan_id": batch.scanID])
             }
         }
+        .sheet(item: $rankedPreview) { file in
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text(file.name).font(.headline).lineLimit(1)
+                    Spacer()
+                    Button("完成") { rankedPreview = nil }.keyboardShortcut(.cancelAction)
+                }
+                MediaPreview(path: file.id)
+            }.padding(16).frame(width: 640, height: 430)
+        }
         .confirmationDialog("加入清理审阅", isPresented: Binding(get: { enrollment != nil }, set: { if !$0 { enrollment = nil } }),
                             titleVisibility: .visible, presenting: enrollment) { path in
             Button("加入并扫描") { review(path, true) }
             Button("取消", role: .cancel) { }
         } message: { path in
             Text("将「\(displayPath(path))」加入扫描范围。扫描会检查文件归属及引用，再显示可审阅的项目。")
+        }
+    }
+
+    @ViewBuilder
+    private var largestFiles: some View {
+        let disk = store.diskUsage?.rows("largest_files")
+        let rows = (disk ?? store.data.rows("largest_files")).map { raw in
+            var named = raw
+            named["name"] = URL(fileURLWithPath: raw.string("path")).lastPathComponent
+            return SpaceNode(raw: named)
+        }
+        if !rows.isEmpty {
+            Panel {
+                DisclosureGroup("大文件排行（\(rows.count)）") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(disk == nil ? "按现有索引的磁盘分配量排序。" : "按启动盘盘点覆盖范围的磁盘分配量排序。")
+                            .font(.caption).foregroundStyle(.secondary)
+                        ForEach(rows) { file in
+                            HStack(spacing: 10) {
+                                Image(systemName: file.icon).foregroundStyle(lilac)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(file.name).font(.callout.weight(.medium))
+                                    Text(displayPath(file.id)).font(.caption).foregroundStyle(.secondary)
+                                }.lineLimit(1).truncationMode(.middle)
+                                Spacer(minLength: 8)
+                                Text(bytes(file.amount)).monospacedDigit().fixedSize()
+                                Button { rankedPreview = file } label: { Image(systemName: "eye") }
+                                    .buttonStyle(.borderless).accessibilityLabel("预览\(file.name)")
+                                FinderButton(path: file.id, reveal: true)
+                                CleanupIcon(title: "审阅\(file.name)") { clean(file) }.disabled(!store.busy.isEmpty)
+                            }
+                            Divider()
+                        }
+                    }.padding(.top, 8)
+                }
+            }
         }
     }
 
