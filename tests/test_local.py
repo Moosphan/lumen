@@ -1469,3 +1469,48 @@ class LocalInventoryTests(unittest.TestCase):
         second = self.call("size_tree", path=str(self.manual), scope=str(self.manual))
         self.assertEqual([row["path"] for row in first["largest_files"]], [str(original)])
         self.assertEqual([row["path"] for row in second["largest_files"]], [str(replacement)])
+
+    def test_space_file_ranking_filters_the_whole_scope_and_paginates(self):
+        boundary = 1_700_000_000
+        for index in range(53):
+            path = self.write(f"Archives/old-{index:02}.mov", b"a" * 32_768)
+            os.utime(path, (boundary - 1, boundary - 1))
+        target = self.write("New/clip.mov", b"b" * 8192)
+        os.utime(target, (boundary, boundary))
+        os.link(target, target.with_name("duplicate.mov"))
+        (self.manual / "outside.mov").write_bytes(b"x" * 8192)
+        (self.home / "alias").symlink_to(self.manual, target_is_directory=True)
+        self.call("size_tree", path=str(self.manual))
+        level = self.call("size_tree")
+        self.assertEqual(len(level["largest_files"]), 50)
+        self.assertNotIn(str(target), {row["path"] for row in level["largest_files"]})
+        query = dict(scope=str(self.home), snapshot=level.get("snapshot"))
+        with patch("engine.lumen.space_tree.build_index", side_effect=AssertionError("filter walked disk")):
+            def rank(**filters):
+                return self.call("space_file_ranking", **query, **filters)
+
+            page = rank(min_bytes=8192, max_bytes=32768, modified_since=boundary)
+            self.assertEqual(page["status"], "ready")
+            self.assertEqual(len(page["files"]), 1)
+            self.assertEqual(page["files"][0]["modified"], boundary)
+            self.assertEqual(Path(page["files"][0]["path"]).parent, target.parent)
+            self.assertEqual(rank(min_bytes=32768, modified_since=boundary)["files"], [])
+            first = rank(modified_before=boundary)
+            second = rank(modified_before=boundary, offset=first["next_offset"])
+            self.assertEqual([len(first["files"]), len(second["files"])], [50, 3])
+            self.assertEqual(len({row["path"] for row in first["files"] + second["files"]}), 53)
+            self.assertIsNone(second["next_offset"])
+            with self.assertRaises(ValueError):
+                rank(min_bytes=-1)
+
+    def test_space_file_ranking_rejects_stale_snapshots(self):
+        self.write("old.mov", b"a" * 8192)
+        first = self.call("size_tree")
+        query = dict(scope=str(self.home), snapshot=first.get("snapshot"))
+        self.call("size_tree", refresh=True)
+        self.assertEqual(self.call("space_file_ranking", **query), {"status": "stale"})
+        new = self.call("size_tree")
+        self.home.rename(self.base / "removed")
+        self.home.mkdir()
+        self.assertEqual(self.call("space_file_ranking", scope=str(self.home), snapshot=new.get("snapshot")),
+                         {"status": "stale"})

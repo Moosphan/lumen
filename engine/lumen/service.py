@@ -788,6 +788,8 @@ def dispatch(state, request, local_home=None, include_system=False, *, cancel=No
         raise ValueError("状态目录必须为当前用户所有，仅本人可读写")
     with (state / ".service.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if cmd == "space_file_ranking":
+            return space_tree.read_file_ranking(state, request)
         if cmd == "size_tree" and request.get("refresh") is not True:
             cached = space_tree.read_level(state, request.get("path") or local_home or Path.home(),
                                            scope=request.get("scope"))

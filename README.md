@@ -47,7 +47,7 @@ GitHub 上现有的旧开发预览包采用临时签名，更换这些包可能�
 | 应用清理详情 | 按应用查看低影响、待确认和保留项目，分析沙盒缓存、临时文件与 Chrome / Chromium 的生成代码缓存 |
 | Agent 工作区 | 28 个工具家族的本地工程或数据盘点，包括 OpenHands Agent Canvas 与 CLI、Oh My Pi、Mistral Vibe、Hermes Agent、Zed、Crush、Kilo Code、TRAE IDE、CLI 与 TraeWork、Kiro IDE 与 CLI、Amp、Conductor、DeepSeek Harness、Pi、Aider 和 Continue。按 Agent 或工程查看共享占用、清理建议、任务收尾单和会话观察 |
 | 模型存储 | Ollama、Hugging Face、LM Studio、ComfyUI 的模型、版本、共享权重和已知工作流引用；支持按固定修订重新获取经验证的 Hugging Face 单文件 |
-| 大文件清理 | 多列卡片展示当前层占用，目录下钻复用快照；按所选目录或挂载卷分别盘点、排行和预览大文件；按视频、图片、音频审阅素材、引用和重复副本 |
+| 大文件清理 | 多列卡片展示当前层占用，目录下钻复用快照；按当前目录或挂载卷排行，组合筛选大小和修改时间，按需加载并预览结果；按视频、图片、音频审阅素材、引用和重复副本 |
 | 清理建议 | 筛选大文件、旧下载、重复件、卸载残留；查看 Xcode、npm、pnpm、pip、uv、Homebrew 和 Docker 的开发缓存占用与处置依据 |
 | 本地 MCP | Agent 可读取脱敏摘要、提交限时草案和查询状态。用户在「扫描范围」审阅实际文件并批准隔离 |
 | 文件与应用处置 | 低影响直接清理、可恢复隔离、同卷废纸篓、受支持应用的卸载；逐项预演和执行前复核 |

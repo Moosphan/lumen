@@ -8,6 +8,7 @@ from collections import defaultdict
 from contextlib import closing
 from heapq import heappush, heapreplace
 from pathlib import Path
+from uuid import uuid4
 
 from .actions import _directory
 
@@ -53,7 +54,7 @@ def _row(path, size, directory=False, partial=False, link=False):
     return dict(path=str(path), name=path.name, directory=directory, bytes=size, partial=partial, link=link)
 
 
-def _measure_subtree(fd, path, parent, home_device, blocked, hidden, owners, directories, largest, depth=0):
+def _measure_subtree(fd, path, parent, home_device, blocked, hidden, owners, directories, depth=0):
     info = os.fstat(fd)
     total, gaps = 0, 0
     excluded_names = blocked.get(path, ())
@@ -72,8 +73,10 @@ def _measure_subtree(fd, path, parent, home_device, blocked, hidden, owners, dir
                             if _identity(file) in owners:
                                 continue
                             owners[_identity(file)] = str(path / entry.name)
-                        total += file.st_blocks * 512
-                        largest.add(path / entry.name, file.st_blocks * 512)
+                        size = file.st_blocks * 512
+                        total += size
+                        if size > 0:
+                            yield str(path / entry.name), size, file.st_mtime_ns // 1_000_000_000
                     elif stat.S_ISDIR(file.st_mode):
                         if depth >= 512:
                             gaps += 1
@@ -83,8 +86,9 @@ def _measure_subtree(fd, path, parent, home_device, blocked, hidden, owners, dir
                             if _identity(os.fstat(subfd)) != _identity(file):
                                 gaps += 1
                                 continue
-                            occupied, missed = _measure_subtree(subfd, path / entry.name, path, home_device, blocked,
-                                                               hidden, owners, directories, largest, depth + 1)
+                            occupied, missed = yield from _measure_subtree(
+                                subfd, path / entry.name, path, home_device, blocked, hidden, owners, directories, depth + 1
+                            )
                             total += occupied
                             gaps += missed
                         finally:
@@ -130,12 +134,8 @@ def build_index(state, path, excluded=()):
     staging = state / ".space-index-building"
     staging.unlink(missing_ok=True)
     os.close(os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-    directories, owners, largest = [], {}, LargestFiles()
+    directories, owners = [], {}
     try:
-        with _directory(root) as fd:
-            info = os.fstat(fd)
-            filesystem = str(os.fstatvfs(fd).f_fsid)
-            _measure_subtree(fd, root, root.parent, info.st_dev, excluded_names, hidden, owners, directories, largest)
         with closing(sqlite3.connect(staging)) as db, db:
             db.execute("PRAGMA journal_mode=OFF")
             db.executescript("""
@@ -145,16 +145,23 @@ def build_index(state, path, excluded=()):
                 );
                 CREATE INDEX children ON directories(parent);
                 CREATE TABLE links(device TEXT, inode TEXT, owner TEXT, PRIMARY KEY(device, inode));
-                CREATE TABLE metadata(root TEXT, excluded TEXT, device TEXT, inode TEXT, filesystem TEXT);
-                CREATE TABLE largest (path TEXT, size INTEGER);
+                CREATE TABLE metadata(root TEXT, excluded TEXT, device TEXT, inode TEXT, filesystem TEXT, snapshot TEXT);
+                CREATE TABLE files(path TEXT, size INTEGER, modified INTEGER);
             """)
+            with _directory(root) as fd:
+                info = os.fstat(fd)
+                filesystem = str(os.fstatvfs(fd).f_fsid)
+                db.executemany("INSERT INTO files VALUES (?, ?, ?)", _measure_subtree(
+                    fd, root, root.parent, info.st_dev, excluded_names, hidden, owners, directories
+                ))
+            db.execute("CREATE INDEX file_size ON files(size)")
+            db.execute("CREATE INDEX file_modified ON files(modified)")
             db.executemany("INSERT INTO directories VALUES (?, ?, ?, ?, ?, ?, ?, ?)", directories)
             db.executemany("INSERT INTO links VALUES (?, ?, ?)",
                            ((str(dev), str(ino), owner) for (dev, ino), owner in owners.items()))
-            db.execute("INSERT INTO metadata VALUES (?, ?, ?, ?, ?)", (
-                str(root), json.dumps(sorted(map(str, blocked))), *map(str, _identity(info)), filesystem))
-            db.executemany("INSERT INTO largest VALUES (?, ?)",
-                           ((row["path"], row["bytes"]) for row in largest.rows()))
+            db.execute("INSERT INTO metadata VALUES (?, ?, ?, ?, ?, ?)", (
+                str(root), json.dumps(sorted(map(str, blocked))), *map(str, _identity(info)), filesystem, uuid4().hex
+            ))
         target = _index_file(state, root)
         os.replace(staging, target)
         (state / INDEX_NAME).unlink(missing_ok=True)
@@ -179,21 +186,67 @@ def read_level(state, path, *, scope=None, validate=True):
     return None
 
 
+def _verified_scope(db, root):
+    stored = db.execute("SELECT excluded, device, inode, filesystem, snapshot FROM metadata WHERE root=?",
+                        (str(root),)).fetchone()
+    if stored is None:
+        return None
+    _, device, inode, filesystem, _ = stored
+    with _directory(root) as fd:
+        volume = os.fstatvfs(fd)
+        if tuple(map(str, _identity(os.fstat(fd)))) != (device, inode) or str(volume.f_fsid) != filesystem:
+            return None
+    return stored, volume
+
+
+def _ranking_page(db, bounds=(), offset=0):
+    where = " WHERE " + " AND ".join(clause for clause, _ in bounds) if bounds else ""
+    page_size = LargestFiles.limit
+    rows = db.execute("SELECT path,size,modified FROM files" + where +
+                      " ORDER BY size DESC, rowid DESC LIMIT ? OFFSET ?",
+                      (*(value for _, value in bounds), page_size + 1, offset)).fetchall()
+    return dict(files=[dict(path=path, bytes=size, modified=modified) for path, size, modified in rows[:page_size]],
+                next_offset=offset + page_size if len(rows) > page_size else None)
+
+
+def read_file_ranking(state, request):
+    scope, snapshot = request.get("scope"), request.get("snapshot")
+    if not isinstance(scope, str) or not Path(scope).is_absolute() or not isinstance(snapshot, str):
+        raise ValueError("请选择已盘点的目录或磁盘")
+    bounds = []
+    for key, condition in (("min_bytes", "size >= ?"), ("max_bytes", "size < ?"),
+                           ("modified_since", "modified >= ?"), ("modified_before", "modified < ?")):
+        if key in request:
+            bounds.append((condition, _ranking_value(request[key])))
+    offset = _ranking_value(request.get("offset", 0))
+    root = Path(scope)
+    file = _index_file(state, root)
+    if file.is_file():
+        try:
+            with closing(sqlite3.connect(file.as_uri() + "?mode=ro", uri=True)) as db:
+                verified = _verified_scope(db, root)
+                if verified is not None and verified[0][-1] == snapshot:
+                    return dict(status="ready", **_ranking_page(db, bounds, offset))
+        except (OSError, sqlite3.Error):
+            pass
+    return {"status": "stale"}
+
+
+def _ranking_value(value):
+    if type(value) is not int or not 0 <= value <= 2**63 - 1:
+        raise ValueError("大文件筛选条件无效")
+    return value
+
+
 def _read_index(file, root, target, validate):
     if not file.is_file():
         return None
     try:
         with closing(sqlite3.connect(file.as_uri() + "?mode=ro", uri=True)) as db:
-            stored = db.execute("SELECT root, excluded, device, inode, filesystem FROM metadata").fetchone()
-            if stored is None or stored[0] != str(root):
+            verified = _verified_scope(db, root)
+            if verified is None:
                 return None
-            _, exclude, root_device, root_inode, filesystem = stored
-            with _directory(root) as scope_fd:
-                if tuple(map(str, _identity(os.fstat(scope_fd)))) != (root_device, root_inode):
-                    return None
-                volume = os.fstatvfs(scope_fd)
-                if str(volume.f_fsid) != filesystem:
-                    return None
+            (exclude, root_device, _, _, snapshot), volume = verified
             scope_bytes, scope_gaps = db.execute(
                 "SELECT occupied,gaps FROM directories WHERE path=?", (str(root),)
             ).fetchone()
@@ -244,12 +297,12 @@ def _read_index(file, root, target, validate):
                             children.append(_row(child, size))
                         else:
                             children.append(_row(child, 0, link=stat.S_ISLNK(info.st_mode)))
-            return dict(path=str(target), scope=str(root), bytes=sum(row["bytes"] for row in children),
+            ranking = _ranking_page(db)
+            return dict(path=str(target), scope=str(root), snapshot=snapshot, bytes=sum(row["bytes"] for row in children),
                         scope_bytes=scope_bytes, scope_gaps=scope_gaps,
                         volume=dict(total_bytes=volume.f_frsize * volume.f_blocks,
                                     free_bytes=volume.f_frsize * volume.f_bavail),
-                        largest_files=[{"path": path, "bytes": size} for path, size in db.execute(
-                            "SELECT path,size FROM largest ORDER BY size DESC,path DESC")],
+                        largest_files=ranking["files"], largest_next_offset=ranking["next_offset"],
                         children=_sorted_children(children), gaps=gaps, indexed_at=file.stat().st_mtime)
     except (OSError, sqlite3.Error, ValueError, TypeError):
         return None

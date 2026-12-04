@@ -11,16 +11,26 @@ private struct SpaceNode: Identifiable {
     var link: Bool { raw["link"] as? Bool == true }
     var application: Bool { directory && name.lowercased().hasSuffix(".app") }
     var icon: String { application ? "app" : directory ? "folder" : link ? "link" : "doc" }
+
+    init(raw: Object) { self.raw = raw }
+
+    init(ranked raw: Object) {
+        var node = raw
+        node["name"] = URL(fileURLWithPath: raw.string("path")).lastPathComponent
+        self.raw = node
+    }
 }
 
 private struct SpaceLevel {
     let path: String
     let scope: String
+    let snapshot: String
     let amount: Int64
     let scopeAmount: Int64
     let scopeGaps: Int64
     let volume: Object?
     let largestFiles: [SpaceNode]
+    let largestNextOffset: Int?
     let children: [SpaceNode]
     let gaps: Int64
     let indexedAt: Date?
@@ -28,16 +38,14 @@ private struct SpaceLevel {
     init(_ raw: Object) {
         path = raw.string("path")
         scope = raw.string("scope")
+        snapshot = raw.string("snapshot")
         amount = raw.number("bytes")
         scopeAmount = raw.number("scope_bytes")
         scopeGaps = raw.number("scope_gaps")
         volume = raw["volume"] as? Object
-        largestFiles = raw.rows("largest_files").map { file in
-            var node = file
-            node["name"] = URL(fileURLWithPath: file.string("path")).lastPathComponent
-            return SpaceNode(raw: node)
-        }
-        children = raw.rows("children").map(SpaceNode.init)
+        largestFiles = raw.rows("largest_files").map(SpaceNode.init(ranked:))
+        largestNextOffset = raw["largest_next_offset"] as? Int
+        children = raw.rows("children").map(SpaceNode.init(raw:))
         gaps = raw.number("gaps")
         indexedAt = (raw["indexed_at"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) }
     }
@@ -131,7 +139,11 @@ struct SpaceBrowser: View {
                 }
                 scopeSummary(current)
                 browser(current)
-                largestFiles(current)
+                if !current.largestFiles.isEmpty {
+                    SpaceFileRanking(store: store, level: current, preview: { rankedPreview = $0 }, review: clean) {
+                        load(trail.last, refresh: true)
+                    }.id(current.snapshot)
+                }
                 if !current.scope.hasPrefix("/Volumes/") { mediaInventory }
             } else if let disconnected {
                 Panel {
@@ -200,38 +212,6 @@ struct SpaceBrowser: View {
                 Text("所在卷 \(bytes(volume.number("free_bytes"))) 可用 / \(bytes(volume.number("total_bytes")))")
             }
         }.font(.caption).monospacedDigit().foregroundStyle(.secondary)
-    }
-
-    @ViewBuilder
-    private func largestFiles(_ level: SpaceLevel) -> some View {
-        let rows = level.largestFiles
-        if !rows.isEmpty {
-            Panel {
-                DisclosureGroup("大文件排行（\(rows.count)）") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        let gaps = level.scopeGaps > 0 ? " · \(level.scopeGaps.formatted()) 处未读取或位于其他卷" : ""
-                        Text("当前盘点范围 · \(displayPath(level.scope))\(gaps)")
-                            .font(.caption).foregroundStyle(.secondary)
-                        ForEach(rows) { file in
-                            HStack(spacing: 10) {
-                                Image(systemName: file.icon).foregroundStyle(lilac)
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(file.name).font(.callout.weight(.medium))
-                                    Text(displayPath(file.id)).font(.caption).foregroundStyle(.secondary)
-                                }.lineLimit(1).truncationMode(.middle)
-                                Spacer(minLength: 8)
-                                Text(bytes(file.amount)).monospacedDigit().fixedSize()
-                                Button { rankedPreview = file } label: { Image(systemName: "eye") }
-                                    .buttonStyle(.borderless).accessibilityLabel("预览\(file.name)")
-                                FinderButton(path: file.id, reveal: true)
-                                CleanupIcon(title: "审阅\(file.name)") { clean(file) }.disabled(!store.busy.isEmpty)
-                            }
-                            Divider()
-                        }
-                    }.padding(.top, 8)
-                }
-            }
-        }
     }
 
     private var mediaInventory: some View {
@@ -417,7 +397,7 @@ struct SpaceBrowser: View {
             guard requestID == id else { return }
             pendingScope = nil
             let level = SpaceLevel(value)
-            if refresh || current?.indexedAt != level.indexedAt { levels.removeAll() }
+            if current?.snapshot != level.snapshot { levels.removeAll() }
             if levels.count >= 16, let expired = levels.keys.first(where: { !requestedTrail.contains($0) }) {
                 levels.removeValue(forKey: expired)
             }
@@ -487,6 +467,162 @@ struct SpaceBrowser: View {
                 return
             }
             enrollment = directory
+        }
+    }
+}
+
+private struct SpaceFileRanking: View {
+    @ObservedObject var store: Store
+    let level: SpaceLevel
+    let preview: (SpaceNode) -> Void
+    let review: (SpaceNode) -> Void
+    let refresh: () -> Void
+
+    private enum SizeBand: String, CaseIterable {
+        case any = "不限大小", small = "小于 100 MB", medium = "100 MB 至 1 GB", large = "1 GB 及以上"
+
+        var bounds: [String: Int] {
+            switch self {
+            case .any: [:]
+            case .small: ["max_bytes": 100_000_000]
+            case .medium: ["min_bytes": 100_000_000, "max_bytes": 1_000_000_000]
+            case .large: ["min_bytes": 1_000_000_000]
+            }
+        }
+    }
+
+    private enum Modified: String, CaseIterable {
+        case any = "不限时间", week = "近 7 天", month = "近 30 天", older = "90 天前"
+
+        func bounds() -> [String: Int] {
+            let days: Int
+            switch self {
+            case .any: return [:]
+            case .week: days = 7
+            case .month: days = 30
+            case .older: days = 90
+            }
+            let now = Date()
+            let cutoff = Calendar.current.date(byAdding: .day, value: -days, to: now) ?? now
+            return [self == .older ? "modified_before" : "modified_since": Int(cutoff.timeIntervalSince1970)]
+        }
+    }
+
+    private struct Page {
+        let files: [SpaceNode]
+        let next: Int?
+    }
+
+    @State private var expanded = false
+    @State private var size = SizeBand.any
+    @State private var modified = Modified.any
+    @State private var bounds: [String: Int] = [:]
+    @State private var page: Page?
+    @State private var stale = false
+
+    var body: some View {
+        let files = page?.files ?? level.largestFiles
+        let next = page == nil ? level.largestNextOffset : page?.next
+        Panel {
+            Button { expanded.toggle() } label: {
+                HStack(spacing: 9) {
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right").font(.caption.weight(.semibold))
+                    Text("大文件排行").font(.headline)
+                    Spacer()
+                    if !stale && !files.isEmpty {
+                        Text("已显示 \(files.count.formatted()) 项").font(.caption).foregroundStyle(.secondary)
+                    }
+                }.contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityLabel("大文件排行")
+                .accessibilityValue(expanded ? "已展开" : "已收起")
+            if expanded {
+                if stale {
+                    Text("此盘点快照已失效。重新盘点后可继续筛选。").foregroundStyle(.secondary)
+                    Button("重新盘点此范围", action: refresh).disabled(!store.busy.isEmpty)
+                } else {
+                    filters
+                    let gaps = level.scopeGaps > 0 ? " · \(level.scopeGaps.formatted()) 处未读取或位于其他卷" : ""
+                    Text("\(displayPath(level.scope)) · 按实际占用从大到小\(gaps)")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if store.busy == "space_file_ranking" {
+                        ProgressView("正在筛选…").controlSize(.small)
+                    }
+                    if files.isEmpty {
+                        Text("没有符合筛选条件的文件").font(.callout).foregroundStyle(.secondary)
+                    } else {
+                        LazyVStack(spacing: 8) {
+                            ForEach(files) { file in
+                                Divider()
+                                row(file)
+                            }
+                        }
+                    }
+                    if let next {
+                        Button("加载更多") { load(size, modified, offset: next) }.disabled(!store.busy.isEmpty)
+                    }
+                }
+            }
+        }
+    }
+
+    private var filters: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            choices("大小", options: SizeBand.allCases, selected: size) { load($0, modified) }
+            choices("修改时间", options: Modified.allCases, selected: modified) { load(size, $0) }
+        }.disabled(!store.busy.isEmpty)
+    }
+
+    private func choices<Value: RawRepresentable & Hashable>(_ label: String, options: [Value], selected: Value,
+                                                            choose: @escaping (Value) -> Void) -> some View where Value.RawValue == String {
+        HStack(spacing: 6) {
+            Text(label).foregroundStyle(.secondary).frame(width: 54, alignment: .leading)
+            ForEach(options, id: \.self) { option in
+                Button(option.rawValue) { choose(option) }
+                    .buttonStyle(.bordered).controlSize(.small)
+                    .tint(option == selected ? lilac : .secondary)
+                    .accessibilityAddTraits(option == selected ? .isSelected : [])
+            }
+        }.font(.caption)
+    }
+
+    private func row(_ file: SpaceNode) -> some View {
+        let date = Date(timeIntervalSince1970: Double(file.raw.number("modified")))
+        return HStack(spacing: 10) {
+            Image(systemName: file.icon).foregroundStyle(lilac)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(file.name).font(.callout.weight(.medium))
+                Text(displayPath(file.id)).font(.caption).foregroundStyle(.secondary)
+            }.lineLimit(1).truncationMode(.middle).help(displayPath(file.id))
+            Spacer(minLength: 8)
+            VStack(alignment: .trailing, spacing: 3) {
+                Text(bytes(file.amount)).monospacedDigit()
+                Text(date, format: .dateTime.year().month().day())
+                    .font(.caption).foregroundStyle(.secondary).accessibilityLabel("修改日期")
+                    .accessibilityValue(date.formatted(date: .abbreviated, time: .omitted))
+            }.fixedSize()
+            Button { preview(file) } label: { Image(systemName: "eye") }
+                .buttonStyle(.borderless).accessibilityLabel("预览\(file.name)")
+            FinderButton(path: file.id, reveal: true)
+            CleanupIcon(title: "审阅\(file.name)") { review(file) }.disabled(!store.busy.isEmpty)
+        }
+    }
+
+    private func load(_ size: SizeBand, _ modified: Modified, offset: Int = 0) {
+        guard store.busy.isEmpty else { return }
+        let requested = offset == 0 ? size.bounds.merging(modified.bounds(), uniquingKeysWith: { first, _ in first }) : bounds
+        var args: Object = ["scope": level.scope, "snapshot": level.snapshot, "offset": offset]
+        for (key, value) in requested { args[key] = value }
+        store.call("space_file_ranking", args) { raw in
+            guard raw.string("status") == "ready" else {
+                stale = true
+                return
+            }
+            self.size = size
+            self.modified = modified
+            bounds = requested
+            let newFiles = raw.rows("files").map(SpaceNode.init(ranked:))
+            let previous = offset == 0 ? [] : page?.files ?? level.largestFiles
+            page = Page(files: previous + newFiles, next: raw["next_offset"] as? Int)
         }
     }
 }

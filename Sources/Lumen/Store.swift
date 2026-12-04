@@ -121,7 +121,7 @@ func resource(_ name: String, source: String) -> URL? {
                 task.waitUntilExit()
                 let envelope = (try? JSONSerialization.jsonObject(with: reply)) as? Object
                 let dashboard = envelope?["data"] as? Object
-                let standalone = ["fixture", "size_tree", "scan_disk_usage", "disk_category_details", "startup_disk_layout", "session_cleanup_draft",
+                let standalone = ["fixture", "size_tree", "space_file_ranking", "scan_disk_usage", "disk_category_details", "startup_disk_layout", "session_cleanup_draft",
                                   "docker_cache_usage", "model_runtime", "model_recovery_options", "model_recover",
                                   "model_pin", "model_forget",
                                   "mcp_pending", "mcp_decline"].contains(command)
@@ -131,6 +131,7 @@ func resource(_ name: String, source: String) -> URL? {
                     guard self.process === task else { return }
                     self.process = nil
                     self.busy = ""
+                    if command == "space_file_ranking" && task.terminationReason == .uncaughtSignal { return }
                     if envelope?["code"] as? String == "full_disk_access_required" {
                         self.needsDiskAccess = true
                         return
@@ -202,7 +203,7 @@ func resource(_ name: String, source: String) -> URL? {
         if scanning, let process, process.isRunning { process.terminate() }
     }
     func cancelSpaceAnalysis() {
-        if busy == "size_tree", let process, process.isRunning { process.terminate() }
+        if ["size_tree", "space_file_ranking"].contains(busy), let process, process.isRunning { process.terminate() }
     }
     func cancelDiskUsage() {
         if busy == "scan_disk_usage", let process, process.isRunning { process.terminate() }

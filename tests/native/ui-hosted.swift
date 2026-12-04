@@ -583,7 +583,21 @@ private func fallbackReport(_ pid: pid_t) {
         _ = try eventually("the nested project's file") { element("notes.txt", in: ax, button: true) }
         try press("notes.txt", in: ax)
         _ = try eventually("the selected file's cleanup action") { element("审阅此文件", in: ax, button: true) }
-        print("Space Browser: multi-row geometry, three directory levels, small and zero-byte files, and file selection verified with AX.")
+        try press("大文件排行", in: ax)
+        try press("90 天前", in: ax)
+        _ = try eventually("the old render is ranked with an available preview") {
+            guard element("预览notes.txt", in: ax, button: false) == nil else { return nil as AXUIElement? }
+            return element("预览render.mov", in: ax, button: true)
+        }
+        try press("1 GB 及以上", in: ax)
+        _ = try eventually("the combined size and date filters produce an empty state") {
+            element("没有符合筛选条件的文件", in: ax, button: false)
+        }
+        try press("小于 100 MB", in: ax)
+        _ = try eventually("the result retains its review action after changing size") {
+            element("审阅render.mov", in: ax, button: true)
+        }
+        print("Space Browser: multi-row geometry, directory navigation, file selection and combined size/date filters verified with AX.")
         try press("扫描范围", in: ax)
         try press("允许本地 MCP", in: ax)
         _ = try eventually("MCP opt-in saved to the isolated workspace") {

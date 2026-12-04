@@ -77,7 +77,9 @@ project.mkdir(parents=True)
 (project / "notes.txt").write_text("Keep this.")
 (project / "empty-marker").touch()
 (project / "long-shoot-name-with-color-reference-and-export-notes-2026.txt").write_text("Small reference.")
-(project / "render.mov").write_bytes(b"render" * 600_000)
+old_render = project / "render.mov"
+old_render.write_bytes(b"render" * 600_000)
+os.utime(old_render, (946688400, 946688400))
 gemini_project = home / "conductor/workspaces/lumen/Gemini Project"
 gemini_project.mkdir(parents=True)
 (gemini_project / "scene.txt").write_text("Keep this source.")
