@@ -515,7 +515,16 @@ private func fallbackReport(_ pid: pid_t) {
         try press("PDF", in: ax)
         _ = try eventually("the full disk indexed PDF folder") { element(pdfFolder, in: ax, button: false) }
         try press("返回空间总览", in: ax)
-        try press("应用排行", in: ax)
+        _ = try eventually("the completed overview transition before application navigation") {
+            guard element("存储构成", in: ax, button: false) != nil,
+                  element("文档明细", in: ax, button: false) == nil else { return nil as Bool? }
+            return true
+        }
+        _ = try eventually("opening the application ranking with a current control") {
+            if element("Sample Studio", in: ax, button: false) != nil { return true }
+            guard let ranking = element("应用排行", in: ax, button: true) else { return nil as Bool? }
+            return AXUIElementPerformAction(ranking, kAXPressAction as CFString) == .success ? true : nil
+        }
         _ = try eventually("the installed application row") { element("Sample Studio", in: ax, button: false) }
         _ = try eventually("the application Finder action") { element("打开目录", in: ax, button: true) }
         try press("Sample Studio 清理详情", in: ax)
