@@ -78,11 +78,11 @@ def main():
         if isinstance(request, dict) and (
                 request.get("cmd") in ("mcp_pending", "mcp_decline", "mcp_approve",
                                        "model_pin", "model_recover", "model_forget", "model_recovery_options",
-                                       "docker_cache_usage")
+                                       "docker_cache_usage", "project_archive_preview", "project_archive")
                 or request.get("cmd") == "settings" and "mcp_enabled" in request):
             if not native:
                 raise ValueError("请在既白窗口执行此操作")
-        if isinstance(request, dict) and request.get("cmd") == "model_recover":
+        if isinstance(request, dict) and request.get("cmd") in ("model_recover", "project_archive_preview", "project_archive"):
             signal.signal(signal.SIGTERM, cancel_recovery)
             signal.signal(signal.SIGINT, cancel_recovery)
         state = Path(os.environ.get("LUMEN_STATE_DIR") or

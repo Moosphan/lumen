@@ -162,6 +162,7 @@ struct WorkspaceView: View {
     @State private var showingCloseout = false
     @State private var growthDimension = "projects"
     @State private var emptyDraftEvent: String?
+    @State private var archiveProject: WorkspaceProject?
 
     private var growth: [String: NSNumber] { store.data["growth"] as? [String: NSNumber] ?? [:] }
     private var search: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -239,6 +240,8 @@ struct WorkspaceView: View {
             agentObservations
         }.disabled(!store.busy.isEmpty).sheet(item: $form) { kind in
             WorkspaceEditor(store: store, kind: kind, task: editingTask)
+        }.sheet(item: $archiveProject) { project in
+            ProjectArchiveView(store: store, project: project)
         }.sheet(isPresented: $showingCloseout) {
             TaskCloseoutView(summary: selectedCloseout, review: { path in
                 showingCloseout = false
@@ -562,6 +565,9 @@ struct WorkspaceView: View {
                 if let delta = growth[project.id], delta.int64Value != 0 {
                     Text("变化 \(bytes(delta.int64Value))").font(.caption).foregroundStyle(.secondary)
                 }
+                Spacer(minLength: 6)
+                Button("归档到外置卷…") { archiveProject = project }
+                    .disabled(store.data.string("scan_id").isEmpty || store.fixtureState != nil)
             }
             if !project.categories.isEmpty {
                 sectionLabel("数据类别")

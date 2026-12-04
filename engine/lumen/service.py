@@ -1,4 +1,5 @@
 """Authorize scopes, persist local state and revalidate previews before actions."""
+import errno
 import fcntl
 import hashlib
 import json
@@ -13,7 +14,7 @@ from pathlib import Path
 
 from . import actions, agent_events, app_cleanup, developer_caches, docker_cache, integrations, local, macmanage
 from . import chromium_cache, kiro_cli, mcp_review, model_inventory, model_recovery, model_runtime, space_tree, task_closeout, trae_cli
-from . import apfs_layout, disk_usage, growth
+from . import apfs_layout, disk_usage, growth, project_archive
 from .fixture import create_fixture
 from .scan import SYSTEM_ROOTS, _under, scan
 
@@ -792,6 +793,61 @@ def recover_model(config, state, lock, local_home, request, cancel):
         raise
 
 
+def project_archive_scope(config, state, project, destination, include_system):
+    source = actions._path(project)
+    target = actions._path(destination)
+    excluded = {state, *map(Path, config['exclude'] + config.get('local_exclude', []))}
+    protected = {Path('/Library'), Path('/Applications'), *SYSTEM_ROOTS, *excluded}
+    if (source == Path('/') or _under(source, protected) or source.name in local.HIDDEN_SCOPE_NAMES
+            or inside(source, target) or inside(target, source) or _under(target, protected)):
+        raise ValueError('请选择已识别的工程和独立磁盘目录')
+    if include_system and Path('/Volumes') not in target.parents:
+        raise ValueError('请选择挂载在「卷」下的外置磁盘目录')
+    report = config['report']
+    manual = set(map(Path, active_roots(config)))
+    indexed = next((row['identity'] for row in report.get('local_locations', [])
+                    if row.get('path') == str(source) and row.get('group') == 'Agent 工程'), None)
+    if str(source) not in report.get('projects', {}) or not (
+            _under(source, manual) or indexed and indexed == root_identity(source)):
+        raise ValueError('工程的盘点身份或授权已变化，请重新扫描')
+    return source, target, excluded
+
+
+def archive_project(config, state, lock, request, include_system, cancel):
+    require_preview(config, request)
+    if request['cmd'] == 'project_archive_preview':
+        source, destination, excluded = project_archive_scope(
+            config, state, request['project'], request['destination'], include_system
+        )
+        plan = project_archive.preview(source, destination, excluded, cancel)
+        config['project_archive_preview'] = plan
+        save_config(state, config)
+        return {key: value for key, value in plan.items() if key not in ('manifest', 'source_id', 'destination_id')}
+
+    plan = config.get('project_archive_preview')
+    if not plan or request.get('preview_id') != plan['preview_id']:
+        raise ValueError('请先预览工程归档')
+    _, _, excluded = project_archive_scope(config, state, plan['source'], plan['destination'], include_system)
+
+    @contextmanager
+    def precommit():
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            current = load_config(state)
+            require_preview(current, request)
+            if current.get('project_archive_preview') != plan:
+                raise ValueError('归档预览已改变，请重新确认')
+            _, _, active_exclusions = project_archive_scope(current, state, plan['source'], plan['destination'], include_system)
+            if active_exclusions != excluded:
+                raise ValueError('归档授权或排除范围已变化')
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+    fcntl.flock(lock, fcntl.LOCK_UN)
+    return project_archive.archive(plan, excluded, cancel=cancel, precommit=precommit)
+
+
 def dispatch(state, request, local_home=None, include_system=False, *, cancel=None):
     state = Path(state).expanduser().absolute()
     if not isinstance(request, dict):
@@ -814,6 +870,17 @@ def dispatch(state, request, local_home=None, include_system=False, *, cancel=No
         config = load_config(state)
         if local_home is not None:
             config.update(_local_home=str(local_home), _include_system=include_system)
+        if cmd in ('project_archive_preview', 'project_archive'):
+            try:
+                return archive_project(config, state, lock, request, include_system, cancel)
+            except project_archive.Cancelled:
+                return {'status': 'cancelled'}
+            except OSError as error:
+                if error.errno in (errno.ENOENT, errno.ENODEV, errno.EIO, errno.ESTALE):
+                    raise ValueError('工程或目标磁盘暂时无法读取，原工程仍在原位置') from error
+                if error.errno == errno.ENOSPC:
+                    raise ValueError('目标磁盘剩余空间不足，原工程仍在原位置') from error
+                raise
         if cmd == "disk_category_details":
             home = Path(local_home) if local_home is not None else Path.home()
             fcntl.flock(lock, fcntl.LOCK_UN)

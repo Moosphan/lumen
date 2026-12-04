@@ -153,7 +153,7 @@ def _locked_file(parent, path, rec):
         os.close(fd)
 
 
-def _rename(src_fd, src, dst_fd, dst):
+def _rename(src_fd, src, dst_fd, dst, *, sync=True):
     """Atomic rename with exclusive destination on Darwin and Linux."""
     libc = ctypes.CDLL(None, use_errno=True)
     if sys.platform == 'darwin':
@@ -167,8 +167,9 @@ def _rename(src_fd, src, dst_fd, dst):
         if error == errno.EEXIST:
             raise ValueError('目标已有同名文件，两个文件均已保留')
         raise OSError(error, os.strerror(error))
-    for directory in (src_fd, dst_fd):
-        os.fsync(directory)
+    if sync:
+        for directory in (src_fd, dst_fd):
+            os.fsync(directory)
 
 
 def _trash_directory(path):

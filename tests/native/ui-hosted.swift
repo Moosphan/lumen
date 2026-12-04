@@ -570,6 +570,15 @@ private func fallbackReport(_ pid: pid_t) {
         }
         _ = try eventually("the expanded project storage categories") { element("数据类别", in: ax, button: false) }
         captureWindow(pid: pid, lab: lab, filename: "Lumen-agent-sweep.png")
+        try press("归档到外置卷…", in: ax)
+        _ = try eventually("archive dialog shows the project and destination selection") {
+            element("工程归档", in: ax, button: false)
+        }
+        _ = try eventually("the available directory picker without opening system dialogs") {
+            element("选择目录…", in: ax, button: true)
+        }
+        try press("完成", in: ax)
+        print("Project archive: native entry and isolated destination dialog verified with AX.")
         try press("模型存储", in: ax)
         try press("模型详情", in: ax)
         _ = try eventually("the model preservation verdict") { element("保留模型", in: ax, button: false) }

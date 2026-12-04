@@ -54,6 +54,7 @@ func resource(_ name: String, source: String) -> URL? {
     @Published var busy = ""
     @Published var notice = ""
     @Published var error: String?
+    @Published private(set) var projectArchiveError: String?
     @Published private(set) var needsDiskAccess = false
     @Published private(set) var diskUsage: Object?
     @Published private(set) var startupDiskLayout: Object?
@@ -105,6 +106,8 @@ func resource(_ name: String, source: String) -> URL? {
         task.standardError = FileHandle.nullDevice
         var body = args
         body["cmd"] = command
+        let archiving = command == "project_archive" || command == "project_archive_preview"
+        if archiving { projectArchiveError = nil }
         do {
             let json = try JSONSerialization.data(withJSONObject: body)
             try task.run()
@@ -124,7 +127,7 @@ func resource(_ name: String, source: String) -> URL? {
                 let standalone = ["fixture", "size_tree", "space_file_ranking", "scan_disk_usage", "disk_category_details", "startup_disk_layout", "session_cleanup_draft",
                                   "docker_cache_usage", "model_runtime", "model_recovery_options", "model_recover",
                                   "model_pin", "model_forget",
-                                  "mcp_pending", "mcp_decline"].contains(command)
+                                  "mcp_pending", "mcp_decline", "project_archive_preview", "project_archive"].contains(command)
                 let presentation = standalone
                     ? nil : dashboard.map(InventoryPresentation.init)
                 DispatchQueue.main.async {
@@ -145,6 +148,7 @@ func resource(_ name: String, source: String) -> URL? {
                         let message = envelope?["error"] as? String ?? "本地引擎未能完成操作（退出码 \(task.terminationStatus)）。"
                         if command == "scan_disk_usage" { self.diskUsageError = message }
                         else if command == "disk_category_details" { self.diskCategoryError = message }
+                        else if archiving { self.projectArchiveError = message }
                         else { self.error = message }
                         return
                     }
@@ -181,7 +185,10 @@ func resource(_ name: String, source: String) -> URL? {
                     done?(dashboard)
                 }
             }
-        } catch { self.error = error.localizedDescription }
+        } catch {
+            if archiving { projectArchiveError = error.localizedDescription }
+            else { self.error = error.localizedDescription }
+        }
     }
 
     func scan(_ scopes: [String], deep: Bool, renewRoots: [String] = []) {
@@ -210,6 +217,10 @@ func resource(_ name: String, source: String) -> URL? {
     }
     func cancelModelRecovery() {
         if busy == "model_recover", let process, process.isRunning { process.terminate() }
+    }
+
+    func cancelProjectArchive() {
+        if ["project_archive_preview", "project_archive"].contains(busy), let process, process.isRunning { process.terminate() }
     }
     func addScope(deep: Bool) {
         guard fixtureState == nil else { return }
