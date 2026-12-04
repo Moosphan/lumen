@@ -336,9 +336,16 @@ def inventory(config, state, incremental=False, full=False, quick=False):
                     app["uninstall_snapshot"] = proof
             except (OSError, ValueError) as error:
                 app["uninstall_reason"] = str(error)
-    report["residuals"] = macmanage.residuals(state, config["roots"], report,
-                                              fixture_roots=[t.parent for t in fixture_trash(config)])
-    remnants = {item["path"]: item for item in report.get("residuals", [])}
+    home = Path(config["_local_home"]) if config.get("_local_home") else None
+    observations = None
+    if installed is not None:
+        observations = macmanage.observe_installations(report["apps"], home, config["_include_system"],
+                                                       set(map(Path, exclusions)), config.get("app_installations", {}))
+        config["app_installations"] = observations
+    remnants = {item["path"]: item for item in macmanage.residuals(
+        state, manual, report, fixture_roots=[t.parent for t in fixture_trash(config)],
+        operation_roots=operation_roots(config, report), observations=observations, home=home
+    )}
     verified_apps = {app["path"] for app in report["apps"] if app.get("verified_install")}
     task_paths = {}
     for task in config["tasks"]:
@@ -363,8 +370,12 @@ def inventory(config, state, incremental=False, full=False, quick=False):
         if (row["decision"] == "safe" and row.get("rule_id") == "fixture.rotated-log.v1"
                 and not any(inside(Path(row["path"]), lab) for lab in lab_roots)):
             row.update(decision="review", reason="演练规则仅在本应用生成的样本目录内生效")
-        if row["path"] in remnants and row["decision"] == "review":
-            row.update(residual=True, reason=remnants[row["path"]]["reason"])
+        remnant = remnants.get(row["path"])
+        if remnant and not row["projects"] and row["decision"] in ("safe", "review"):
+            proof = {k: remnant[k] for k in ("bundle_id", "app_path", "app_version", "origin", "category")}
+            if "installer_version" in remnant:
+                proof["installer_version"] = remnant["installer_version"]
+            row.update(decision="review", residual=True, residual_proof=proof, reason=remnant["reason"])
         path = Path(row["path"])
         if _under(path, protected_paths):
             row.update(decision="keep", reason="用户标记保留或任务正在引用")
@@ -384,6 +395,8 @@ def inventory(config, state, incremental=False, full=False, quick=False):
         for item in report["files"]:
             if item["path"] in model_paths:
                 item.update(decision="keep", reason="模型文件、共享权重或模型依赖需要保留")
+    report["residuals"] = [remnants[row["path"]] for row in report["files"]
+                           if row.get("residual") and row["decision"] == "review"]
     local.summarize(report)
     if installed is not None:
         try:
@@ -445,7 +458,7 @@ def perform(config, state, request, temporary_task=None, planned_paths=(), *, cl
     for path in requested:
         old, row = preview.get(path), current.get(path)
         fields = ("dev", "ino", "size", "mtime_ns", "ctime_ns", "decision", "rule_id", "cleanup_kind", "app_path",
-                  "developer_cache_review")
+                  "developer_cache_review", "residual_proof")
         if not old or not row or any(old.get(f) != row.get(f) for f in fields):
             skipped.append({"path": path, "status": "skipped", "reason": "预演已过期，请重新扫描"})
             continue
@@ -455,6 +468,9 @@ def perform(config, state, request, temporary_task=None, planned_paths=(), *, cl
             continue
         if row.get("cleanup_kind") == "compiled_code" and action != "quarantine":
             skipped.append({"path": path, "status": "skipped", "reason": "生成代码缓存仅支持可恢复隔离"})
+            continue
+        if row.get("residual") and action != "quarantine":
+            skipped.append({"path": path, "status": "skipped", "reason": "应用残留仅支持可恢复隔离"})
             continue
         if require_all and not mcp_candidate(row, scoped_roots, state):
             skipped.append({"path": path, "status": "skipped", "reason": "草案的引用或保留状态发生变化"})

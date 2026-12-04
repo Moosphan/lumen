@@ -35,6 +35,75 @@ class LocalInventoryTests(unittest.TestCase):
     def call(self, cmd, **args):
         return dispatch(self.state, {"cmd": cmd, **args}, local_home=self.home)
 
+    def test_signed_app_removed_outside_lumen_can_offer_reversible_residuals(self):
+        bundle = "com.microsoft.VSCode"
+        info = self.write("Applications/Visual Studio Code.app/Contents/Info.plist", plistlib.dumps({
+            "CFBundleIdentifier": bundle, "CFBundlePackageType": "APPL", "CFBundleShortVersionString": "1.95.3",
+        }))
+        app = info.parent.parent
+        log = self.write(f"Library/Logs/{bundle}/old.log", b"previous launch")
+        cache = self.write(f"Library/Caches/{bundle}/rebuildable.tmp", b"generated")
+        unrelated = self.write(f"Library/Caches/{bundle}.helper/old.tmp")
+        profile = self.write(f"Library/Application Support/{bundle}/settings.json")
+        db = self.write(f"Library/Caches/{bundle}/workspace.sqlite")
+        cached_data = self.write(f"Library/Caches/{bundle}/workspace.sqlite.tmp")
+        cached_render = self.write(f"Library/Caches/{bundle}/Cache_Data/rough.mov")
+        cached_unknown = self.write(f"Library/Caches/{bundle}/user-data.dat")
+        shared = self.write(f"Library/Group Containers/{bundle}/old.log")
+        checksum = hashlib.sha256(b"fixture official package").hexdigest()
+        package = self.write("Downloads/Code.zip", b"fixture official package")
+        lookalike = self.write("Downloads/VSCode-darwin-arm64.zip", b"x" * package.stat().st_size)
+        with patch("engine.lumen.macmanage._verify_distribution", create=True) as verify, \
+             patch("engine.lumen.macmanage._registration_absent", return_value=True) as absent, \
+             patch("engine.lumen.macmanage.INSTALLER_RELEASES", {(bundle, package.stat().st_size): {checksum: "1.95.3"}}, create=True):
+            self.assertEqual(self.call("scan_local", startup=True)["residuals"], [])
+            verify.assert_called_once_with(app, bundle)
+            other = self.base / "moved.app"
+            app.rename(other)
+            removed = self.call("scan_local", startup=True)
+            records = {row["path"]: row for row in removed["residuals"]}
+            self.assertEqual(set(records), {str(log), str(cache), str(package)})
+            self.assertEqual(records[str(log)]["origin"], "verified_install")
+            self.assertEqual(records[str(package)]["category"], "installer")
+            self.assertEqual(records[str(package)]["installer_version"], "1.95.3")
+            chosen = list(records)
+            dry = self.call("run", action="trash", paths=chosen, scan_id=removed["scan_id"])
+            self.assertEqual({row["status"] for row in dry["last_action"]["items"]}, {"skipped"})
+            absent.return_value = False
+            rejected = self.call("run", action="quarantine", paths=chosen, scan_id=dry["scan_id"])
+            self.assertEqual({row["status"] for row in rejected["last_action"]["items"]}, {"skipped"})
+            absent.return_value = True
+            refresh = self.call("scan_local", startup=True)
+            batch = self.call("run", action="quarantine", paths=chosen, scan_id=refresh["scan_id"])["last_action"]
+            self.assertEqual({row["status"] for row in batch["items"]}, {"quarantined"})
+            self.assertTrue(all(not Path(path).exists() for path in chosen))
+            restored = self.call("restore", batch_id=batch["id"])["last_action"]
+            self.assertEqual({row["status"] for row in restored["items"]}, {"restored"})
+            self.assertEqual(package.read_bytes(), b"fixture official package")
+            self.assertTrue(all(path.exists() for path in
+                                (unrelated, profile, db, cached_data, cached_render, cached_unknown, shared, lookalike)))
+            other.rename(app)
+            self.assertEqual(self.call("scan_local", startup=True)["residuals"], [])
+
+    def test_unverified_or_replaced_app_directory_cannot_create_residuals(self):
+        bundle = "com.microsoft.VSCode"
+        app = self.write("Applications/Code.app/Contents/Info.plist", plistlib.dumps({
+            "CFBundleIdentifier": bundle, "CFBundlePackageType": "APPL", "CFBundleShortVersionString": "1.95.3",
+        })).parent.parent
+        self.write(f"Library/Logs/{bundle}/old.log")
+        with patch("engine.lumen.macmanage._verify_distribution", side_effect=ValueError("unsigned"), create=True), \
+             patch("engine.lumen.macmanage._registration_absent", return_value=True):
+            self.call("scan_local", startup=True)
+            app.rename(self.base / "moved.app")
+            self.assertEqual(self.call("scan_local", startup=True)["residuals"], [])
+        (self.base / "moved.app").rename(app)
+        with patch("engine.lumen.macmanage._verify_distribution", create=True), \
+             patch("engine.lumen.macmanage._registration_absent", return_value=True):
+            self.call("scan_local", startup=True)
+            app.parent.rename(self.base / "offlined")
+            app.parent.mkdir()
+            self.assertEqual(self.call("scan_local", startup=True)["residuals"], [])
+
     def test_startup_disk_breakdown_fills_gaps_without_counting_external_files(self):
         from engine.lumen import disk_usage
 

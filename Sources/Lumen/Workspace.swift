@@ -104,15 +104,24 @@ struct AppRanking: View {
                         ForEach(groups.keys.sorted(), id: \.self) { identifier in
                             let entries = groups[identifier] ?? []
                             if let first = entries.first {
-                                HStack {
+                                let allocated = entries.reduce(0) { total, entry in
+                                    total + ((entry["allocated_bytes"] as? NSNumber)?.int64Value ?? entry.number("size"))
+                                }
+                                HStack(spacing: 12) {
+                                    Image(systemName: "app.dashed").foregroundStyle(lilac).frame(width: 24)
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text(URL(fileURLWithPath: first.string("app_path")).deletingPathExtension().lastPathComponent)
                                             .font(.callout.weight(.semibold))
-                                        Text(identifier).font(.caption).foregroundStyle(.secondary)
+                                        Text([identifier, first.string("app_version")].filter { !$0.isEmpty }.joined(separator: " · "))
+                                            .font(.caption).foregroundStyle(.secondary)
+                                        Text(first.string("origin") == "verified_install" ? "原安装签名已核验" : "既白卸载记录")
+                                            .font(.caption).foregroundStyle(.secondary)
                                     }
                                     Spacer()
-                                    Text("\(entries.count.formatted()) 项待确认")
-                                        .font(.caption).foregroundStyle(.secondary)
+                                    VStack(alignment: .trailing, spacing: 3) {
+                                        Text(bytes(allocated)).monospacedDigit()
+                                        Text("\(entries.count.formatted()) 项待确认").font(.caption).foregroundStyle(.secondary)
+                                    }
                                     Button("审阅残留") {
                                         reviewResiduals(identifier, Set(entries.map { $0.string("path") }))
                                     }.disabled(!store.busy.isEmpty)
@@ -120,7 +129,7 @@ struct AppRanking: View {
                             }
                         }
                     }
-                    Text("按已验证的卸载记录匹配应用专属缓存和日志。")
+                    Text("可审阅已核验归属的缓存、日志和安装包，并在清理记录中恢复隔离项。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }

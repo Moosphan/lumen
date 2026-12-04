@@ -192,7 +192,9 @@ struct ReviewView: View {
                     Spacer()
                     ForEach(["clean","quarantine","trash"], id: \.self) { action in
                         Button(actions[action] ?? "") { preview = BatchPreview(action: action, files: chosen, batch: nil, scanID: store.data.string("scan_id")) }
-                            .disabled(chosen.isEmpty || !store.busy.isEmpty || (action == "clean" && chosen.contains { $0.decision != "safe" }))
+                            .disabled(chosen.isEmpty || !store.busy.isEmpty
+                                      || (action == "clean" && chosen.contains { $0.decision != "safe" })
+                                      || (action == "trash" && chosen.contains { $0.raw["residual"] as? Bool == true }))
                     }
                 }
                 if current == nil {
@@ -363,6 +365,14 @@ struct FileDetail: View {
                     Text(file.path)
                     Text("\(bytes(file.size)) · \(verdicts[file.decision] ?? file.decision) · \(file.raw.string("kind"))").foregroundStyle(lilac)
                     Text(file.reason)
+                    if let proof = file.raw["residual_proof"] as? Object {
+                        Text("原安装 · \(proof.string("bundle_id")) · \(proof.string("app_version"))")
+                        Text(displayPath(proof.string("app_path"))).foregroundStyle(.secondary)
+                        if !proof.string("installer_version").isEmpty {
+                            Text("已核对的安装包版本 · \(proof.string("installer_version"))")
+                        }
+                        Text("仅支持移入隔离区，可从清理记录恢复。").foregroundStyle(.secondary)
+                    }
                     if !file.owner.isEmpty { Text("归属应用 · " + file.owner) }
                     ForEach(["projects","agents","refs","shared_owners","model_versions"], id: \.self) { key in
                         let labels = ["projects":"关联工程", "agents":"Agent", "refs":"引用位置","shared_owners":"共享使用方","model_versions":"模型版本"]

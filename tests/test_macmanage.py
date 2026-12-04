@@ -2,11 +2,14 @@ import hashlib
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import subprocess
 import tempfile
 import unittest
 
 from engine.lumen import macmanage as m
+from engine.lumen.service import dispatch
+from unittest.mock import patch
 
 
 class MacManageTests(unittest.TestCase):
@@ -136,3 +139,19 @@ class SignedReleaseTests(unittest.TestCase):
             restored = m.restore(root / 'state', [apps], batch['id'])
             self.assertEqual(restored['items'][0]['status'], 'restored')
             self.assertEqual(m.app_snapshot(app), snapshot)
+
+            offline_state = root / 'observed-installation'
+            downloads = root / 'Downloads'
+            downloads.mkdir()
+            installer = downloads / 'renamed-official-package.zip'
+            shutil.copyfile(archive, installer)
+            def scan():
+                return dispatch(offline_state, {'cmd': 'scan_local', 'startup': True}, local_home=root)
+
+            self.assertEqual(scan()['residuals'], [])
+            app.rename(root / 'removed.app')
+            # The immutable signed bundle and downloaded bytes are real. Stub only the hosted VM's registry.
+            with patch.object(m, '_registration_absent', return_value=True):
+                rows = scan()['residuals']
+            self.assertEqual([row['path'] for row in rows], [str(installer)])
+            self.assertEqual((rows[0]['origin'], rows[0]['installer_version']), ('verified_install', '1.95.3'))

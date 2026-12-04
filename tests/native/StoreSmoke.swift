@@ -197,6 +197,26 @@ import Foundation
         store.call("restore", ["batch_id": batch.string("id")])
         try await waitForReply(store)
         precondition(FileManager.default.fileExists(atPath: sample.path))
+        guard let app = store.data.rows("apps").first(where: { $0.string("bundle_id") == "com.lumen.fixture" }),
+              app["uninstall_snapshot"] as? Object != nil else { fatalError("Missing synthetic app uninstall snapshot") }
+        let log = store.roots[0] + "/Library/Logs/com.lumen.fixture/expired-1.log"
+        let profile = fixture.appendingPathComponent("Library/Application Support/com.lumen.fixture/session.db")
+        let profileBytes = try Data(contentsOf: profile)
+        store.call("uninstall", ["path": app.string("path"), "scan_id": store.data.string("scan_id")])
+        try await waitForReply(store)
+        precondition(!FileManager.default.fileExists(atPath: app.string("path")))
+        let remnants = store.data.rows("residuals")
+        precondition(remnants.map { $0.string("path") } == [log])
+        precondition(remnants.first?.string("origin") == "lumen_uninstall")
+        store.call("run", ["action": "quarantine", "paths": [log], "scan_id": store.data.string("scan_id")])
+        try await waitForReply(store)
+        guard let removed = store.data["last_action"] as? Object else { fatalError("Missing residual isolation result") }
+        precondition(removed.rows("items").first?.string("status") == "quarantined")
+        store.call("restore", ["batch_id": removed.string("id")])
+        try await waitForReply(store)
+        precondition(FileManager.default.fileExists(atPath: log))
+        let keptProfile = try Data(contentsOf: profile)
+        precondition(keptProfile == profileBytes)
         store.call("settings", ["roots": []])
         try await waitForReply(store)
         precondition(store.roots.isEmpty && store.files.isEmpty)
@@ -204,6 +224,6 @@ import Foundation
         try await waitForReply(store)
         precondition(store.fixtureState == nil && store.roots == [original.path])
         precondition(store.data.paths("keep") == [kept.path])
-        print("Native Store passed scoped scan, fixture isolation, quarantine, restore and revocation.")
+        print("Native Store passed scoped scan, fixture isolation, residual evidence, quarantine, restore and revocation.")
     }
 }
