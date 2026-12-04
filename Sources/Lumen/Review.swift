@@ -214,6 +214,8 @@ struct ReviewView: View {
                                     Text(file.path).font(.caption).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
                                 }.frame(maxWidth: .infinity, alignment: .leading)
                             }.buttonStyle(.plain)
+                                .accessibilityLabel(file.name)
+                                .accessibilityValue(displayPath(file.path))
                             Text(verdicts[file.decision] ?? file.decision).foregroundStyle(lilac)
                             Text(bytes(file.size)).monospacedDigit().frame(width: 72, alignment: .trailing)
                         }

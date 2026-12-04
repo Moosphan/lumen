@@ -188,6 +188,9 @@ struct Workbench: View {
                         .onChange(of: selectedCategory?.id) { _ in
                             scroll.scrollTo("workspace-heading", anchor: .top)
                         }
+                        .onChange(of: page) { _ in
+                            scroll.scrollTo("workspace-heading", anchor: .top)
+                        }
                     }
                 }
             }

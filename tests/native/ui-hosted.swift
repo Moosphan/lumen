@@ -460,7 +460,8 @@ private func fallbackReport(_ pid: pid_t) {
         _ = try eventually("the storage chart legend") { element("存储构成", in: ax, button: false) }
         _ = try eventually("the grouped cleanup plan") { element("清理计划", in: ax, button: false) }
         try press("审阅下载文件，待确认", in: ax)
-        _ = try eventually("the scoped download candidate") { element("recording.mov", in: ax, button: false) }
+        _ = try eventually("the scoped cleanup review") { element("清除筛选", in: ax, button: true) }
+        _ = try eventually("the scoped download candidate") { element("archive.zip", in: ax, button: true) }
         if element("移入隔离区", in: ax, button: true) != nil {
             throw Failure("Opening a review group preselected a file requiring confirmation")
         }
