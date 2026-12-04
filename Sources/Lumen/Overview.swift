@@ -12,7 +12,11 @@ struct InventoryCategory: Identifiable {
         case "library": return "缓存与资源库"
         case "downloads": return "下载"
         case "media": return "图片、音频与视频"
+        case "documents": return "文档"
+        case "trash": return "废纸篓"
+        case "macos": return "macOS"
         case "models": return "本地模型"
+        case "unclassified": return "未归类占用"
         default: return "其他文件"
         }
     }
@@ -23,7 +27,11 @@ struct InventoryCategory: Identifiable {
         case "library": return Color(red: 0.94, green: 0.62, blue: 0.72)
         case "downloads": return Color(red: 0.98, green: 0.74, blue: 0.48)
         case "media": return Color(red: 0.53, green: 0.80, blue: 0.62)
+        case "documents": return Color(red: 0.69, green: 0.81, blue: 0.97)
+        case "trash": return Color(red: 0.74, green: 0.60, blue: 0.51)
+        case "macos": return Color(red: 0.71, green: 0.69, blue: 0.81)
         case "models": return Color(red: 0.46, green: 0.60, blue: 0.95)
+        case "unclassified": return Color(white: 0.33)
         default: return Color(white: 0.54)
         }
     }
@@ -32,17 +40,20 @@ struct InventoryCategory: Identifiable {
 struct SpaceOverview: View {
     @ObservedObject var store: Store
     let review: (String) -> Void
+    let reviewGroup: (CleanupPlan.Group) -> Void
     let applications: () -> Void
     let workspaces: () -> Void
+    let openCategory: (InventoryCategory) -> Void
+    let scanDisk: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var highlighted: String?
-    @State private var disk: (total: Int64, free: Int64) = (0, 0)
-
     var body: some View {
-        let categories = store.data.rows("categories").map { InventoryCategory(id: $0.string("id"), amount: $0.number("bytes")) }
-        let total = store.data.number("indexed_bytes")
-        let safe = store.inventory.safeCount
-        let pending = store.inventory.reviewCount
+        let disk = store.fixtureState == nil
+            ? (store.diskUsage ?? store.data["disk_usage"] as? Object) : nil
+        let categories = (disk ?? store.data).rows("categories")
+            .map { InventoryCategory(id: $0.string("id"), amount: $0.number("bytes")) }
+        let chartTotal = categories.reduce(Int64(0)) { $0 + $1.amount }
+        let total = disk?.number("used_bytes") ?? chartTotal
         let current = categories.first { $0.id == highlighted }
         VStack(alignment: .leading, spacing: 20) {
             Panel {
@@ -50,7 +61,16 @@ struct SpaceOverview: View {
                     Label("存储构成", systemImage: "chart.donut")
                         .font(.system(size: 15, weight: .semibold))
                     Spacer()
-                    if total > 0 { Text("按已盘点数据计算").font(.caption).foregroundStyle(.secondary) }
+                    if store.busy == "scan_disk_usage" {
+                        ProgressView().controlSize(.small)
+                        Button("停止盘点") { store.cancelDiskUsage() }
+                    } else if disk != nil && !store.needsDiskAccess {
+                        Button("盘点启动盘分类", action: scanDisk)
+                            .disabled(!store.busy.isEmpty)
+                    }
+                    if store.diskUsage?["unclassified_details"] != nil && !categories.contains(where: { $0.id == "unclassified" }) {
+                        Button("查看补查明细") { openCategory(InventoryCategory(id: "unclassified", amount: 0)) }
+                    }
                 }
                 if categories.isEmpty {
                     ContentPlaceholder(icon: "internaldrive", title: store.busy.isEmpty ? "暂无可显示的空间数据" : "正在盘点本机空间",
@@ -62,10 +82,10 @@ struct SpaceOverview: View {
                             ForEach(Array(categories.enumerated()), id: \.element.id) { index, category in
                                 let start = categories.prefix(index).reduce(Int64(0)) { $0 + $1.amount }
                                 let end = start + category.amount
-                                let fraction = Double(category.amount) / Double(total)
+                                let fraction = Double(category.amount) / Double(chartTotal)
                                 let gap = min(fraction * 0.15, 0.004)
-                                Circle().trim(from: Double(start) / Double(total) + gap,
-                                              to: Double(end) / Double(total) - gap)
+                                Circle().trim(from: Double(start) / Double(chartTotal) + gap,
+                                              to: Double(end) / Double(chartTotal) - gap)
                                     .stroke(category.color.opacity(highlighted == nil || highlighted == category.id ? 1 : 0.24),
                                             style: StrokeStyle(lineWidth: 16, lineCap: .butt))
                                     .rotationEffect(.degrees(-90))
@@ -74,59 +94,38 @@ struct SpaceOverview: View {
                                 Text(bytes(current?.amount ?? total))
                                     .font(.system(size: 26, weight: .semibold, design: .rounded)).monospacedDigit()
                                     .lineLimit(1).minimumScaleFactor(0.68)
-                                Text(current?.label ?? "已盘点占用").font(.caption).foregroundStyle(.secondary)
-                            }.padding(16)
+                                Text(current?.label ?? (disk == nil ? "已盘点占用" : "启动盘已用"))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }.padding(16).transaction { $0.animation = nil }
                         }
                         .frame(width: 168, height: 168).padding(10)
                         .accessibilityHidden(true)
                         VStack(spacing: 3) {
                             ForEach(categories) { category in
-                                HStack(spacing: 8) {
-                                    Circle().fill(category.color).frame(width: 8, height: 8)
-                                    Text(category.label).lineLimit(1)
-                                    Spacer(minLength: 6)
-                                    Text(bytes(category.amount)).foregroundStyle(.secondary)
-                                    Text((Double(category.amount) / Double(total)).formatted(.percent.precision(.fractionLength(1))))
-                                        .frame(width: 54, alignment: .trailing)
-                                }
-                                .font(.system(size: 12)).monospacedDigit()
-                                .padding(.vertical, 5).padding(.horizontal, 8)
+                                legendEntry(category, total: chartTotal)
                                 .background(.white.opacity(highlighted == category.id ? 0.06 : 0), in: RoundedRectangle(cornerRadius: 6))
                                 .onHover { hovered in
                                     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { highlighted = hovered ? category.id : nil }
                                 }
-                                .accessibilityElement(children: .combine)
                             }
                         }
                     }.padding(.vertical, 8)
                 }
-                if disk.total > 0 {
+                if let disk {
+                    let capacity = disk.number("total_bytes")
+                    let free = disk.number("free_bytes")
                     Divider().padding(.top, 4)
                     HStack {
                         Label("启动盘容量", systemImage: "internaldrive").font(.caption.weight(.semibold))
                         Spacer()
-                        Text("\(bytes(disk.free)) 可用 / \(bytes(disk.total))")
+                        Text("\(bytes(free)) 可用 / \(bytes(capacity))")
                             .font(.caption).monospacedDigit().foregroundStyle(.secondary)
                     }
-                    ProportionBar(value: Double(max(0, disk.total - disk.free)) / Double(disk.total), color: lilac.opacity(0.7))
+                    ProportionBar(value: Double(total) / Double(max(1, capacity)), color: lilac.opacity(0.7))
+                    coverageNote(disk)
                 }
             }
-            Panel {
-                HStack(alignment: .center) {
-                    VStack(alignment: .leading, spacing: 7) {
-                        Label("清理建议", systemImage: "sparkles").font(.headline)
-                        Text(store.data.string("scan_id").isEmpty ? "完成扫描后会列出可审阅的项目。" :
-                             "\(safe.formatted()) 项低影响 · \(pending.formatted()) 项待确认")
-                            .foregroundStyle(.secondary).font(.callout)
-                    }
-                    Spacer()
-                    if safe > 0 {
-                        Button("低影响清理") { review("safe") }.buttonStyle(.bordered)
-                    }
-                    Button("审阅清理项目") { review(safe == 0 ? "review" : "") }
-                        .buttonStyle(.borderedProminent).disabled(safe == 0 && pending == 0)
-                }
-            }
+            CleanupPlanPanel(store: store, review: review, reviewGroup: reviewGroup)
             HStack(spacing: 12) {
                 Button(action: applications) {
                     overviewLink("应用排行", icon: "macwindow", count: "\(store.data.rows("apps").count.formatted()) 个应用")
@@ -136,12 +135,45 @@ struct SpaceOverview: View {
                 }
             }.buttonStyle(.plain)
         }
-        .task(id: store.generation) {
-            let path = store.fixtureState == nil ? NSHomeDirectory() : store.roots.first ?? NSHomeDirectory()
-            let attributes = try? FileManager.default.attributesOfFileSystem(forPath: path)
-            disk = ((attributes?[.systemSize] as? NSNumber)?.int64Value ?? 0,
-                    (attributes?[.systemFreeSize] as? NSNumber)?.int64Value ?? 0)
+    }
+
+    private func legendEntry(_ category: InventoryCategory, total: Int64) -> some View {
+        Button { openCategory(category) } label: {
+            HStack(spacing: 8) {
+                Circle().fill(category.color).frame(width: 8, height: 8)
+                Text(category.label).lineLimit(1)
+                Spacer(minLength: 6)
+                Text(bytes(category.amount)).foregroundStyle(.secondary)
+                Text(share(category.amount, total: total)).frame(width: 54, alignment: .trailing)
+                Image(systemName: "chevron.right").foregroundStyle(lilac)
+            }
+            .font(.system(size: 12)).monospacedDigit()
+            .padding(.vertical, 5).padding(.horizontal, 8)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .accessibilityLabel("查看\(category.label)")
+        .accessibilityValue(bytes(category.amount))
+    }
+
+    private func share(_ amount: Int64, total: Int64) -> String {
+        let fraction = Double(amount) / Double(total)
+        return fraction < 0.0005 ? "<0.1%" : fraction.formatted(.percent.precision(.fractionLength(1)))
+    }
+
+    private func coverageNote(_ disk: Object) -> some View {
+        let classified = bytes(disk.number("classified_bytes"))
+        let gaps = disk.number("gaps")
+        let note: String
+        if disk["allocation_overlaps"] as? Bool == true {
+            note = "已归类 \(classified)。APFS 共享空间可能重复计量，比例按已归类空间计算。"
+        } else if disk.string("coverage") == "disk" {
+            note = "已归类 \(classified)。未归类占用可能包括快照、其他卷及未能读取的位置。"
+        } else {
+            note = "已归类 \(classified)。盘点启动盘分类可补查清理索引以外的位置。"
+        }
+        return Text(gaps > 0 ? "\(note) 跳过了 \(gaps.formatted()) 处位置。" : note)
+            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }
 
     private func overviewLink(_ title: String, icon: String, count: String) -> some View {
@@ -152,6 +184,74 @@ struct SpaceOverview: View {
             Text(count).font(.caption).foregroundStyle(.secondary)
             Image(systemName: "arrow.right").font(.caption).foregroundStyle(.secondary)
         }.padding(14).background(surface, in: RoundedRectangle(cornerRadius: 10))
+    }
+}
+
+private struct CleanupPlanPanel: View {
+    @ObservedObject var store: Store
+    let review: (String) -> Void
+    let reviewGroup: (CleanupPlan.Group) -> Void
+    @State private var showingAll = false
+
+    var body: some View {
+        let plan = store.inventory.cleanupPlan
+        Panel {
+            HStack(alignment: .center) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("清理计划", systemImage: "sparkles").font(.headline)
+                    if plan.groups.isEmpty {
+                        Text(store.data.string("scan_id").isEmpty ? "完成扫描后将生成清理计划。" : "本次扫描没有可审阅的清理项。")
+                            .font(.callout).foregroundStyle(.secondary)
+                    } else {
+                        Text("\(bytes(plan.footprint.allocated)) 候选占用 · \(store.inventory.safeCount.formatted()) 项低影响 · \(store.inventory.reviewCount.formatted()) 项待确认")
+                            .font(.callout).monospacedDigit().foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                if store.inventory.safeCount > 0 {
+                    Button("低影响清理") { review("safe") }.buttonStyle(.bordered)
+                }
+                Button("审阅清理项目") { review(store.inventory.safeCount == 0 ? "review" : "") }
+                    .buttonStyle(.borderedProminent).disabled(plan.groups.isEmpty)
+            }
+            if !plan.groups.isEmpty {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(showingAll ? plan.groups[...] : plan.groups.prefix(4)) { group in
+                        Divider()
+                        groupRow(group)
+                    }
+                }
+                if plan.groups.count > 4 {
+                    Button(showingAll ? "收起分组" : "查看全部 \(plan.groups.count.formatted()) 组") { showingAll.toggle() }
+                        .buttonStyle(.link)
+                }
+            }
+        }
+    }
+
+    private func groupRow(_ group: CleanupPlan.Group) -> some View {
+        let verdict = group.id.decision == "safe" ? "低影响" : "待确认"
+        return Button { reviewGroup(group) } label: {
+            HStack(spacing: 12) {
+                Image(systemName: group.id.decision == "safe" ? "checkmark.circle" : "folder")
+                    .foregroundStyle(lilac).frame(width: 20)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(group.title).font(.callout.weight(.semibold)).lineLimit(1)
+                    Text(group.reasons.joined(separator: " · "))
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                Text(verdict).font(.caption).foregroundStyle(.secondary)
+                VStack(alignment: .trailing, spacing: 3) {
+                    Text(bytes(group.footprint.allocated)).font(.callout.weight(.medium))
+                    Text("\(group.paths.count.formatted()) 项").font(.caption).foregroundStyle(.secondary)
+                }.monospacedDigit().fixedSize()
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(lilac)
+            }.padding(.vertical, 9).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("审阅\(group.title)，\(verdict)")
+        .accessibilityValue(bytes(group.footprint.allocated))
     }
 }
 

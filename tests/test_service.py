@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from engine.lumen.fixture import create_fixture
 from engine.lumen.service import dispatch
@@ -38,6 +39,74 @@ class Workflow(unittest.TestCase):
         self.assertTrue(call({'cmd':'scan','roots':[str(self.root)]})['ok'])
         self.assertTrue(call({'cmd':'status'})['data']['files'])
         self.assertFalse(call({'cmd':'run','action':'exec','paths':[str(self.root)]})['ok'])
+
+    def test_agent_observations_are_deduplicated_without_finishing_the_task(self):
+        root = str(self.root / 'Projects/Trailer')
+        self.scan()
+        output = self.root / 'Projects/Trailer/preview/temporary.txt'
+        output.write_text('registered temporary')
+        task = dict(id='codex-session:session-1', agent='Codex', root=root, temporary=[str(output)])
+        self.cmd('task', **task)
+        self.cmd('settings', automatic_rules=['task.declared-temporary.quarantine.v1'])
+        event = dict(hook_event_name='Stop', session_id='session-1', cwd=root, turn_id='turn-1',
+                     last_assistant_message='private output', transcript_path=str(self.root / 'private'))
+        self.assertFalse(self.cmd('agent_event', agent='Codex', event=event)['duplicate'])
+        self.assertTrue(self.cmd('agent_event', agent='Codex', event=event)['duplicate'])
+        self.assertFalse(self.cmd('agent_event', agent='Codex', event={**event, 'hook_event_name': 'SessionEnd',
+                                                                      'reason': 'other'})['duplicate'])
+        dashboard = self.cmd('status')
+        self.assertEqual([item['stage'] for item in dashboard['agent_observations']],
+                         ['session_ended', 'turn_finished'])
+        self.assertFalse(dashboard['tasks'][0]['closed'])
+        self.assertTrue(output.exists())
+        self.assertNotIn('private output', (self.state / 'workspace.json').read_text())
+        script = Path(__file__).resolve().parents[1] / 'engine/agent_event.py'
+        hook = subprocess.run([sys.executable, '-I', '-B', str(script), 'Codex'],
+                              input=json.dumps(event), env={**os.environ, 'LUMEN_STATE_DIR': str(self.state)},
+                              capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(hook.stdout), {})
+        self.assertEqual(hook.stderr, '')
+        self.assertEqual(self.cmd('settings', roots=[])['agent_observations'], [])
+
+    def test_closeout_tracks_task_batch_and_later_recovery(self):
+        self.scan()
+        root = self.root / 'Projects/Trailer'
+        source = root / 'media/theme.wav'
+        cache = root / '.cache/transcode.dat'
+        cache.parent.mkdir(exist_ok=True)
+        cache.write_text('temporary content')
+        task = dict(id='edit-1', agent='Codex', root=str(root),
+                    inputs=[str(source)], temporary=[str(cache)])
+        self.cmd('task', **task)
+        self.cmd('settings', automatic_rules=['task.declared-temporary.quarantine.v1'])
+        dashboard = self.cmd('task', **task, closed=True)
+        summary, = dashboard['task_closeouts']
+        item = next(row for row in summary['items'] if row['path'] == str(cache))
+        self.assertEqual(item['actions'][0]['status'], 'quarantined')
+        self.assertTrue(any(row['path'] == str(source) and row['refs'] for row in summary['items']))
+        batch, = summary['batch_ids']
+        self.cmd('restore', batch_id=batch)
+        summary, = self.cmd('status')['task_closeouts']
+        item = next(row for row in summary['items'] if row['path'] == str(cache))
+        self.assertEqual(item['actions'][0]['status'], 'restored')
+
+    def test_interrupted_closeout_recovers_committed_batch_link_without_repeating_the_move(self):
+        self.scan()
+        root = self.root / 'Projects/Trailer'
+        draft = root / 'preview/temp.txt'
+        draft.write_text('temporary content')
+        task = dict(id='interrupted', agent='Codex', root=str(root), temporary=[str(draft)])
+        self.cmd('task', **task)
+        self.cmd('settings', automatic_rules=['task.declared-temporary.quarantine.v1'])
+        with patch('engine.lumen.service.measure_batch', side_effect=RuntimeError('interrupted')):
+            with self.assertRaisesRegex(RuntimeError, 'interrupted'):
+                self.cmd('task', **task, closed=True)
+        summary, = self.cmd('status')['task_closeouts']
+        item, = summary['items']
+        self.assertEqual(item['actions'][0]['status'], 'quarantined')
+        self.assertFalse(item['indexed'])
+        self.assertTrue(self.cmd('task', **task, closed=True)['duplicate'])
+        self.assertEqual(self.cmd('status')['task_closeouts'][0]['batch_ids'], summary['batch_ids'])
 
     def test_scan_clean_and_preserve_offline_workspace(self):
         dashboard = self.scan()
@@ -221,10 +290,34 @@ class Workflow(unittest.TestCase):
             result = self.cmd('task',root=str(self.root),id='metrics',agent='Codex',closed=True)
         quarantined, cleaned = result['last_actions']
         self.assertEqual((quarantined['action'],quarantined['measured_free_delta']),('quarantine',-200))
+        self.assertEqual(quarantined['measured_volumes'], [
+            dict(device=9, free_before=10000, free_after=9800, delta=-200)])
         self.assertEqual((cleaned['action'],cleaned['measured_free_delta']),('clean',None))
         history = {batch['id']:batch for batch in self.cmd('status')['history']}
         self.assertEqual(history[quarantined['id']]['measured_free_delta'],-200)
         self.assertIsNone(history[cleaned['id']]['measured_free_delta'])
+
+    def test_workspace_growth_survives_restart_and_invalidates_on_scope_change(self):
+        project = self.root / 'Projects/Trailer'
+        path = project / 'new-render.mov'
+        self.scan()
+        day = 20_000 * 86400
+        with patch('engine.lumen.growth.time.time', return_value=day):
+            report = self.cmd('settings', projects={str(project): ['Codex']})
+        self.assertFalse(report['usage_growth']['since'])
+        path.write_bytes(os.urandom(50_000))
+        with patch('engine.lumen.growth.time.time', return_value=day + 86400):
+            report = self.scan()
+        growth = report['usage_growth']
+        self.assertEqual(growth['since'], day)
+        for dimension, key in (('projects', str(project)), ('agents', '共享 Agent'), ('kinds', 'video')):
+            metric = next(row for row in growth[dimension] if row['id'] == key)
+            self.assertGreaterEqual(metric['delta'], path.stat().st_blocks * 512)
+        self.assertEqual(self.cmd('status')['usage_growth'], growth)
+        with patch('engine.lumen.growth.time.time', return_value=day + 86400):
+            report = self.cmd('settings', exclude=[str(path)])
+        self.assertEqual(report['usage_growth']['status'], 'scope_changed')
+        self.assertFalse(report['usage_growth']['since'])
 
     def test_automatic_quarantine_rechecks_ctime_after_busy_probe(self):
         from unittest.mock import patch
@@ -293,3 +386,27 @@ class Workflow(unittest.TestCase):
         row = next(r for r in report['files'] if r['path']==file)
         self.assertIn(project,row['projects'])
         self.assertIn('Codex',row['agents'])
+
+    def test_session_cleanup_draft_uses_snapshot_and_keeps_source_files(self):
+        project = self.root / 'Projects/Trailer'
+        generated = project / 'build/output.bin'
+        generated.parent.mkdir()
+        generated.write_text('synthetic build artifact')
+        source = project / 'source.py'
+        source.write_text('print("preserve")')
+        referenced = project / 'build/retained.bin'
+        referenced.write_text('still in use')
+        (project / 'preview.html').write_text('<a href="build/retained.bin">link</a>')
+        report = self.scan()
+        event = self.cmd('agent_event', agent='Codex', event={
+            'hook_event_name': 'Stop', 'cwd': str(project), 'session_id': 'draft-fixture', 'turn_id': 'one',
+        })['event']
+        before = (self.state / 'workspace.json').read_bytes()
+        draft = self.cmd('session_cleanup_draft', event_id=event['event_id'], scan_id=report['scan_id'])
+        self.assertIn(str(generated), draft['paths'])
+        self.assertNotIn(str(source), draft['paths'])
+        self.assertNotIn(str(referenced), draft['paths'])
+        self.assertTrue(generated.exists() and referenced.exists())
+        self.assertEqual((self.state / 'workspace.json').read_bytes(), before)
+        with self.assertRaises(ValueError):
+            self.cmd('session_cleanup_draft', event_id=event['event_id'], scan_id='obsolete')

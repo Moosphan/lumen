@@ -25,10 +25,19 @@ struct PreviewSheet: View {
         }
     }
     var body: some View {
+        let footprint = CleanupFootprint(preview.files)
         VStack(alignment: .leading, spacing: 14) {
             Text("操作预演 · " + (actions[preview.action] ?? preview.action)).font(.title2.bold())
             Text(explanation)
-            Text("\(preview.files.count) 个文件 · 逻辑大小 \(bytes(preview.files.reduce(0) { $0 + $1.size }))").foregroundStyle(lilac)
+            Text("\(preview.files.count.formatted()) 个文件 · 逻辑大小 \(bytes(footprint.logical))").foregroundStyle(lilac)
+            if footprint.hasReclaimEstimate {
+                Text("磁盘分配量 \(bytes(footprint.allocated))").font(.callout).foregroundStyle(.secondary)
+                if ["clean", "quarantine", "trash", "purge"].contains(preview.action) {
+                    let label = preview.action == "quarantine" || preview.action == "trash" ? "清空后预计可释放" : "预计可释放"
+                    Text("\(label) \(bytes(footprint.estimatedReclaimable)) · 共享数据与快照可能减少实际释放量")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
             Divider()
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
@@ -136,6 +145,7 @@ struct ReviewView: View {
         let chosen = current?.selected(selection) ?? []
         let markedSafe = current?.safePaths ?? []
         return VStack(alignment: .leading, spacing: 12) {
+            developerCaches
             Panel {
                 HStack {
                     TextField("搜索文件名或路径", text: $query).textFieldStyle(.roundedBorder)
@@ -182,7 +192,9 @@ struct ReviewView: View {
                     Spacer()
                     ForEach(["clean","quarantine","trash"], id: \.self) { action in
                         Button(actions[action] ?? "") { preview = BatchPreview(action: action, files: chosen, batch: nil, scanID: store.data.string("scan_id")) }
-                            .disabled(chosen.isEmpty || !store.busy.isEmpty || (action == "clean" && chosen.contains { $0.decision != "safe" }))
+                            .disabled(chosen.isEmpty || !store.busy.isEmpty
+                                      || (action == "clean" && chosen.contains { $0.decision != "safe" })
+                                      || (action == "trash" && chosen.contains { $0.raw["residual"] as? Bool == true }))
                     }
                 }
                 if current == nil {
@@ -204,6 +216,8 @@ struct ReviewView: View {
                                     Text(file.path).font(.caption).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
                                 }.frame(maxWidth: .infinity, alignment: .leading)
                             }.buttonStyle(.plain)
+                                .accessibilityLabel(file.name)
+                                .accessibilityValue(displayPath(file.path))
                             Text(verdicts[file.decision] ?? file.decision).foregroundStyle(lilac)
                             Text(bytes(file.size)).monospacedDigit().frame(width: 72, alignment: .trailing)
                         }
@@ -237,6 +251,105 @@ struct ReviewView: View {
             }
         }
     }
+    @ViewBuilder
+    private var developerCaches: some View {
+        let groups = store.data.rows("developer_caches")
+        if !groups.isEmpty {
+            Panel {
+                DisclosureGroup("开发工具缓存（\(groups.count)）") {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(Array(groups.enumerated()), id: \.offset) { _, group in
+                            let paths = group.paths("review_paths")
+                            let isDockerDisk = group.string("sizing") == "vm_image"
+                            HStack(spacing: 10) {
+                                Image(systemName: "terminal").foregroundStyle(lilac).frame(width: 24)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(group.string("evidence")).font(.callout.weight(.medium))
+                                        .lineLimit(2)
+                                    Text(group.string("reason")).font(.caption).foregroundStyle(.secondary)
+                                        .lineLimit(2).help(group.string("reason"))
+                                }
+                                Spacer(minLength: 8)
+                                VStack(alignment: .trailing, spacing: 4) {
+                                    Text(bytes(group.number("allocated_bytes"))).monospacedDigit()
+                                    if isDockerDisk {
+                                        Text("虚拟磁盘占用").font(.caption).foregroundStyle(.secondary)
+                                    } else if !paths.isEmpty {
+                                        Text("\(paths.count) 项待审阅").font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
+                                FinderButton(path: group.string("path"), reveal: isDockerDisk)
+                                if !paths.isEmpty {
+                                    CleanupIcon(title: "审阅\(group.string("tool"))缓存") {
+                                        showDeveloperCache(group)
+                                    }.disabled(!store.busy.isEmpty)
+                                }
+                            }
+                            if isDockerDisk && store.fixtureState == nil {
+                                DockerCacheUsage(store: store, groupID: group.string("id"))
+                            }
+                        }
+                    }.padding(.top, 8)
+                }
+            }
+        }
+    }
+
+    private func showDeveloperCache(_ group: Object) {
+        owner = ""
+        path = ""
+        verdict = ""
+        query = ""
+        kind = ""
+        age = "不限时间"
+        minimumSize = "不限大小"
+        duplicatesOnly = false
+        residualsOnly = false
+        selectedTask = ""
+        selection.removeAll()
+        project = group.string("tool") + " 缓存"
+        bucketPaths = Set(group.paths("review_paths"))
+    }
+}
+
+private struct DockerCacheUsage: View {
+    @ObservedObject var store: Store
+    let groupID: String
+    @State private var summary: Object = [:]
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Docker 构建缓存").font(.callout.weight(.medium))
+                if store.busy == "docker_cache_usage" {
+                    ProgressView("正在读取本机 Docker…").controlSize(.small)
+                } else {
+                    switch summary.string("status") {
+                    case "ok":
+                        let total = bytes(summary.number("reported_bytes"))
+                        let shared = bytes(summary.number("shared_bytes"))
+                        let unused = bytes(summary.number("unused_unshared_bytes"))
+                        Text("\(summary.number("entries").formatted()) 项 · 引擎报告 \(total) · 共享 \(shared) · 未使用且未共享 \(unused)")
+                        Text("统计 Docker 内置构建器。虚拟磁盘的实际释放量需单独核对。")
+                    case "invalid_response":
+                        Text("Docker 返回的缓存数据不完整，暂无法统计。")
+                    case "unavailable":
+                        Text("本机 Docker Desktop 未响应。可在它运行后重试。")
+                    default:
+                        Text("读取正在运行的 Docker Desktop，查看内置构建器的用量。")
+                    }
+                }
+            }.font(.caption).foregroundStyle(.secondary)
+            Spacer(minLength: 8)
+            Button(summary.isEmpty ? "读取构建缓存" : "刷新构建缓存") {
+                store.call("docker_cache_usage", ["scan_id": store.data.string("scan_id"), "group_id": groupID]) {
+                    summary = $0
+                }
+            }.fixedSize().disabled(!store.busy.isEmpty)
+        }
+        .padding(.vertical, 8).padding(.leading, 34)
+        .onChange(of: store.generation) { _ in summary = [:] }
+    }
 }
 
 struct FileDetail: View {
@@ -252,6 +365,14 @@ struct FileDetail: View {
                     Text(file.path)
                     Text("\(bytes(file.size)) · \(verdicts[file.decision] ?? file.decision) · \(file.raw.string("kind"))").foregroundStyle(lilac)
                     Text(file.reason)
+                    if let proof = file.raw["residual_proof"] as? Object {
+                        Text("原安装 · \(proof.string("bundle_id")) · \(proof.string("app_version"))")
+                        Text(displayPath(proof.string("app_path"))).foregroundStyle(.secondary)
+                        if !proof.string("installer_version").isEmpty {
+                            Text("已核对的安装包版本 · \(proof.string("installer_version"))")
+                        }
+                        Text("仅支持移入隔离区，可从清理记录恢复。").foregroundStyle(.secondary)
+                    }
                     if !file.owner.isEmpty { Text("归属应用 · " + file.owner) }
                     ForEach(["projects","agents","refs","shared_owners","model_versions"], id: \.self) { key in
                         let labels = ["projects":"关联工程", "agents":"Agent", "refs":"引用位置","shared_owners":"共享使用方","model_versions":"模型版本"]

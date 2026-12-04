@@ -6,12 +6,14 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import stat
 import subprocess
 import uuid
 
 from . import actions as a
+from .scan import _digest as file_digest, _read as read_recorded_file
 
 
 SIGNING_TEAMS = {
@@ -20,6 +22,19 @@ SIGNING_TEAMS = {
     'com.colliderli.iina': '67CQ77V27R',
 }
 SUPPORTED_BUNDLES = frozenset(SIGNING_TEAMS) | {'com.lumen.fixture'}
+# Official VS Code Apple Silicon packages. The 1.95.3 archive is also exercised in hosted CI.
+INSTALLER_RELEASES = {
+    ('com.microsoft.VSCode', 135_066_855): {
+        'fe01f564777afb75703e748ada00f1204f0495be54947d6ffb513e5a5eb16a08': '1.95.3',
+    },
+    ('com.microsoft.VSCode', 344_870_006): {
+        '586a43a40dae63ee140a948409d45b87854e023bcb16881ac12f3a9ab2c6b046': '1.149.0',
+    },
+    ('com.microsoft.VSCode', 383_920_492): {
+        '5e93e551fefb60e6eda2766b5a7e04f856b510bb9d55a9a6783a4a483dba63b0': '1.149.0',
+    },
+}
+RESIDUAL_DIRECTORIES = {'Caches': 'cache', 'Logs': 'log'}
 _DIR = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
 
 
@@ -69,6 +84,18 @@ def _summary(path, entries):
                 kind='directory' if stat.S_ISDIR(mode) else 'file')
 
 
+def _verify_distribution(path, bundle):
+    team = SIGNING_TEAMS[bundle]
+    requirement = f'=anchor apple generic and identifier "{bundle}" and certificate leaf[subject.OU] = "{team}"'
+    try:
+        signature = subprocess.run(['/usr/bin/codesign', '--verify', '--strict', '-R', requirement, str(path)],
+                                   capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError('无法验证应用签名') from exc
+    if signature.returncode:
+        raise ValueError('安装包签名、发行团队或签名标识无法核实')
+
+
 def _app(path, fixture_roots):
     path = a._path(path)
     if path.suffix != '.app' or path.parent.name != 'Applications' or any(
@@ -95,15 +122,7 @@ def _app(path, fixture_roots):
         if path.parent.parent not in {a._path(root) for root in fixture_roots}:
             raise ValueError('演练应用未在此工作区登记')
     else:
-        team = SIGNING_TEAMS[bundle]
-        requirement = f'=anchor apple generic and identifier "{bundle}" and certificate leaf[subject.OU] = "{team}"'
-        try:
-            signature = subprocess.run(['/usr/bin/codesign', '--verify', '--strict', '-R', requirement, str(path)],
-                                       capture_output=True, timeout=60)
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise ValueError('无法验证应用签名') from exc
-        if signature.returncode:
-            raise ValueError('安装包签名、发行团队或签名标识无法核实')
+        _verify_distribution(path, bundle)
     version = values.get('CFBundleShortVersionString')
     if not isinstance(version, str) or not version:
         raise ValueError('应用版本未知')
@@ -369,7 +388,8 @@ def _registration_absent(bundle_id):
     script = """ObjC.import('AppKit');
     function run(argv) {
         const urls = $.NSWorkspace.sharedWorkspace.URLsForApplicationsWithBundleIdentifier(argv[0]);
-        return Number(urls.count) === 0 ? 'absent' : 'present';
+        const running = $.NSRunningApplication.runningApplicationsWithBundleIdentifier(argv[0]);
+        return Number(urls.count) === 0 && Number(running.count) === 0 ? 'absent' : 'present';
     }"""
     try:
         result = subprocess.run(['/usr/bin/osascript', '-l', 'JavaScript', '-e', script, bundle_id],
@@ -379,16 +399,120 @@ def _registration_absent(bundle_id):
         return False
 
 
-def residuals(state_dir, roots, report, fixture_roots=()):
-    """Review-only files from verified namespaces of installations removed here."""
+def _install_fingerprint(path):
+    with a._directory(path.parent) as parent, a._directory(path) as package, a._directory(path / 'Contents') as contents:
+        info = os.stat('Info.plist', dir_fd=contents, follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError('应用元数据不可用')
+        directory = os.fstat(parent)
+        return [[directory.st_dev, directory.st_ino], _identity(os.fstat(package)), _identity(info), info.st_ctime_ns]
+
+
+def observe_installations(apps, home, include_system, excluded, previous):
+    """Keep bounded evidence for signed standalone apps seen in standard locations."""
+    locations = {home / 'Applications'} | ({Path('/Applications')} if include_system else set())
+    def eligible(path):
+        return path.parent in locations and not any(a._inside(path, root) or a._inside(root, path) for root in excluded)
+
+    observed = {
+        path: value for path, value in previous.items() if eligible(Path(path))
+    }
+    for app in apps:
+        path, bundle = Path(app['path']), app.get('bundle_id')
+        if path.suffix != '.app' or bundle not in SIGNING_TEAMS or not eligible(path):
+            continue
+        key = str(path)
+        old = observed.pop(key, None)
+        if not app.get('version') or app.get('size_partial'):
+            continue
+        try:
+            fingerprint = _install_fingerprint(path)
+            proof = dict(bundle_id=bundle, version=app['version'], team=SIGNING_TEAMS[bundle], fingerprint=fingerprint)
+            if proof != old:
+                _verify_distribution(path, bundle)
+                if _install_fingerprint(path) != fingerprint:
+                    continue
+            observed[key] = proof
+        except (OSError, ValueError):
+            continue
+    return dict(list(observed.items())[-24:])
+
+
+def _missing_install(app, device, parent_inode=None):
+    try:
+        with a._directory(app.parent) as parent:
+            info = os.fstat(parent)
+            if info.st_dev != device or (parent_inode is not None and info.st_ino != parent_inode):
+                return False
+            try:
+                os.stat(app.name, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                return True
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def _installer_version(path, record, bundle):
+    releases = INSTALLER_RELEASES.get((bundle, record['size']))
+    if not releases or path.suffix.casefold() not in {'.zip', '.dmg', '.pkg'}:
+        return None
+    try:
+        return releases.get(read_recorded_file(path, record, file_digest))
+    except (OSError, ValueError):
+        return None
+
+
+def _generated_residual(path, record, namespace, category):
+    if category == 'log':
+        return bool(re.search(r'\.log(?:\.\d+)?(?:\.gz)?$', path.name.casefold()))
+    # Keep profiles, user-created materials, databases, and unclassified data even in Caches.
+    parts = path.relative_to(namespace).parts
+    suffixes = {part.casefold() for part in path.suffixes}
+    if record.get('kind') not in (None, 'cache') or suffixes & {
+        '.db', '.sqlite', '.sqlite3', '.json', '.plist', '.yaml', '.yml', '.toml', '.xml', '.bak',
+    } or path.name.casefold().endswith(('-wal', '-shm', '-journal')):
+        return False
+    return path.suffix.casefold() in {'.tmp', '.cache'} or any(
+        part.casefold() in {'gpucache', 'code cache', 'cache_data'} for part in parts[:-1]
+    )
+
+
+def residuals(state_dir, roots, report, fixture_roots=(), *, operation_roots=None, observations=None, home=None):
+    """Match only verified installation records to exclusive, scoped residual files."""
     installed = {app.get('bundle_id') for app in report.get('apps', [])}
     roots = [a._path(r) for r in roots]
+    allowed = roots if operation_roots is None else [a._path(r) for r in operation_roots]
     labs = {a._path(p) for p in fixture_roots}
     candidates = {}
+    orphaned = {}
     checked = {}
+
+    def register(app, bundle, library, version, origin, fixture=False):
+        if fixture:
+            checked[bundle] = True
+        proof = dict(bundle_id=bundle, app_path=str(app), app_version=version, origin=origin)
+        for directory, category in RESIDUAL_DIRECTORIES.items():
+            candidates[library / directory / bundle] = dict(proof, category=category)
+        if not fixture:
+            orphaned[bundle] = proof
+
+    def absent(bundle):
+        if bundle not in checked:
+            checked[bundle] = _registration_absent(bundle)
+        return checked[bundle]
+
+    home = home or Path.home()
+    for path, proof in (observations or {}).items():
+        app, bundle = Path(path), proof['bundle_id']
+        if (bundle in installed or SIGNING_TEAMS.get(bundle) != proof['team']
+                or not _missing_install(app, *proof['fingerprint'][0])):
+            continue
+        register(app, bundle, home / 'Library', proof['version'], 'verified_install')
+
     with a._journal(state_dir) as (db, state):
         _table(db)
-        for row in db.execute("SELECT * FROM app_op WHERE status IN ('quarantined','purged')"):
+        for row in db.execute("SELECT * FROM app_op WHERE status IN ('quarantined','purged') ORDER BY rowid"):
             app = Path(row['path'])
             snap = json.loads(row['snapshot'])
             bundle = snap['bundle_id']
@@ -396,40 +520,47 @@ def residuals(state_dir, roots, report, fixture_roots=()):
                 continue
             try:
                 _scope(app, roots)
-                with a._directory(app.parent) as parent:
-                    if os.fstat(parent).st_dev != snap['dev']:
-                        continue
-                    try:
-                        os.stat(app.name, dir_fd=parent, follow_symlinks=False)
-                    except FileNotFoundError:
-                        pass
-                    else:
-                        continue
-            except (OSError, ValueError):
+            except ValueError:
                 continue
-            if app.parent.parent in labs and bundle == 'com.lumen.fixture':
-                library = app.parent.parent / 'Library'
-            else:
-                if bundle not in checked:
-                    checked[bundle] = _registration_absent(bundle)
-                if not checked[bundle]:
-                    continue
-                library = Path.home() / 'Library'
-            for category in ('Caches', 'Logs'):
-                candidates[library / category / bundle] = (app, bundle)
+            if not _missing_install(app, snap['dev']):
+                continue
+            fixture = app.parent.parent in labs and bundle == 'com.lumen.fixture'
+            if bundle == 'com.lumen.fixture' and not fixture:
+                continue
+            library = (app.parent.parent if fixture else home) / 'Library'
+            register(app, bundle, library, snap['version'], 'lumen_uninstall', fixture)
+
+    if not candidates:
+        return []
     result = []
     for record in report.get('files', []):
         if (record.get('decision') not in ('safe','review') or record.get('refs') or
-                record.get('nlink') != 1 or record.get('kind') == 'symlink' or record.get('projects')):
+                record.get('nlink') != 1 or record.get('kind') in ('symlink', 'model') or record.get('projects')
+                or record.get('shared_container') or record.get('shared_owners')):
             continue
         path = a._path(record['path'])
+        namespace = next((parent for parent in path.parents if parent in candidates), None)
+        match = candidates.get(namespace)
+        in_downloads = path.parent == home / 'Downloads'
+        if not match and not in_downloads:
+            continue
+        if match and not _generated_residual(path, record, namespace, match['category']):
+            continue
         try:
-            a._eligible(path, roots, state.parent)
+            a._eligible(path, allowed, state.parent)
         except ValueError:
             continue
-        match = next((candidates[parent] for parent in path.parents if parent in candidates), None)
-        if match:
-            app, bundle = match
-            result.append(dict(path=str(path), size=record['size'], bundle_id=bundle, app_path=str(app),
-                               decision='review', reason='已移出的应用在该用户资源库下的专属缓存或日志，需逐项审阅'))
+        if match is None:
+            for bundle, proof in orphaned.items():
+                if (bundle, record['size']) not in INSTALLER_RELEASES or not absent(bundle):
+                    continue
+                version = _installer_version(path, record, bundle)
+                if version:
+                    match = dict(proof, category='installer', installer_version=version)
+                    break
+        if match is not None and absent(match['bundle_id']):
+            source = '既白卸载记录' if match['origin'] == 'lumen_uninstall' else '此前已核验发布方签名与安装位置'
+            evidence = {'cache': '应用专属缓存', 'log': '应用专属日志', 'installer': '官方安装归档 SHA-256 匹配'}
+            result.append(dict(match, path=str(path), allocated_bytes=record.get('allocated_bytes', record['size']),
+                               size=record['size'], decision='review', reason=f"{source} · {evidence[match['category']]}"))
     return result
