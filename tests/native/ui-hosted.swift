@@ -56,6 +56,20 @@ private func press(_ name: String, in app: AXUIElement) throws {
     }
 }
 
+private func scrollContainingPaneToBottom(of control: AXUIElement) -> Bool {
+    var node = control
+    // The ranking is below the directory canvas. Lazy rows only materialize inside the viewport.
+    for _ in 0..<20 {
+        if let bar = attribute(node, kAXVerticalScrollBarAttribute), CFGetTypeID(bar) == AXUIElementGetTypeID() {
+            return AXUIElementSetAttributeValue(bar as! AXUIElement, kAXValueAttribute as CFString,
+                                                NSNumber(value: 1.0)) == .success
+        }
+        guard let parent = attribute(node, kAXParentAttribute), CFGetTypeID(parent) == AXUIElementGetTypeID() else { break }
+        node = parent as! AXUIElement
+    }
+    return false
+}
+
 private func mcpCall(bundle: URL, tool: String, arguments: [String: Any] = [:]) throws -> [String: Any] {
     let messages: [[String: Any]] = [
         ["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": [
@@ -594,6 +608,11 @@ private func fallbackReport(_ pid: pid_t) {
             element("没有符合筛选条件的文件", in: ax, button: false)
         }
         try press("小于 100 MB", in: ax)
+        _ = try eventually("the old render returns after changing size") {
+            element("已显示 1 项", in: ax, button: false)
+        }
+        let rankHeader = try eventually("the ranking header before scrolling") { element("大文件排行", in: ax, button: true) }
+        guard scrollContainingPaneToBottom(of: rankHeader) else { throw Failure("Could not scroll the large-file ranking into view") }
         _ = try eventually("the result retains its review action after changing size") {
             element("审阅render.mov", in: ax, button: true)
         }
