@@ -482,7 +482,7 @@ private func fallbackReport(_ pid: pid_t) {
         _ = try eventually("the directory for the expanded PDF category") {
             element(pdfFolder, in: ax, button: false)
         }
-        try press("读取 APFS 信息", in: ax)
+        try press("查看 APFS 卷与快照", in: ax)
         _ = try eventually("APFS metadata stays isolated in the test workspace") {
             element("隔离环境不读取启动盘 APFS 信息。", in: ax, button: false)
         }

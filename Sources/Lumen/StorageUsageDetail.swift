@@ -7,6 +7,7 @@ struct StorageUsageDetail: View {
     @State private var byCategory = true
     @State private var collapsedGroups: Set<String> = []
     @State private var expandedTypes: Set<String> = []
+    @State private var showingAPFS = false
 
     private var scanning: Bool { store.busy == "scan_disk_usage" }
 
@@ -22,7 +23,7 @@ struct StorageUsageDetail: View {
         let details = store.diskUsage?["unclassified_details"] as? Object
         return VStack(alignment: .leading, spacing: 18) {
             summary(details)
-            APFSLayoutPanel(store: store)
+            if showingAPFS { APFSLayoutPanel(store: store) }
             if let details {
                 if details.number("found_bytes") > 0 {
                     breakdown(details, grouped: true)
@@ -98,6 +99,14 @@ struct StorageUsageDetail: View {
                     metric("未归类占用", amount: unclassified)
                 }
                 Spacer(minLength: 12)
+                if store.fixtureState == nil {
+                    Button(showingAPFS ? "收起 APFS" : "查看 APFS 卷与快照") {
+                        showingAPFS.toggle()
+                        if showingAPFS && store.startupDiskLayout == nil && store.busy.isEmpty {
+                            store.call("startup_disk_layout")
+                        }
+                    }.buttonStyle(.bordered)
+                }
                 if scanning {
                     Button("停止盘点") { store.cancelDiskUsage() }
                 } else if store.needsDiskAccess {
